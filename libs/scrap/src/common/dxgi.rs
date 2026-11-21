@@ -41,6 +41,13 @@ impl Capturer {
 }
 
 impl TraitCapturer for Capturer {
+    fn supports_desktop_regions(&self) -> bool {
+        self.inner.supports_desktop_regions()
+    }
+
+    fn set_desktop_regions(&mut self, enabled: bool) {
+        self.inner.set_desktop_regions(enabled);
+    }
     fn frame<'a>(&'a mut self, timeout: Duration) -> io::Result<Frame<'a>> {
         match self.inner.frame(timeout.as_millis() as _) {
             Ok(frame) => Ok(frame),
@@ -69,6 +76,7 @@ impl TraitCapturer for Capturer {
 }
 
 pub struct PixelBuffer<'a> {
+    pub(crate) damage: Option<crate::desktop_regions::Damage>,
     data: &'a [u8],
     pixfmt: Pixfmt,
     width: usize,
@@ -82,6 +90,7 @@ impl<'a> PixelBuffer<'a> {
         let mut stride = Vec::new();
         stride.push(stride0);
         PixelBuffer {
+            damage: None,
             data,
             pixfmt,
             width,

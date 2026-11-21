@@ -135,7 +135,7 @@ fn is_valid_capture_frame_length(shmem_len: usize, frame_len: usize) -> bool {
 #[inline]
 fn shared_memory_flink_path_by_name(name: &str) -> ResultType<PathBuf> {
     let mut dir = crate::platform::user_accessible_folder()?;
-    dir = dir.join(hbb_common::config::APP_NAME.read().unwrap().clone());
+    dir = dir.join(hbb_common::config::runtime_namespace());
     dir = dir.join(SHMEM_PARENT_DIR);
     Ok(dir.join(format!("shared_memory{}", name)))
 }
@@ -321,7 +321,7 @@ impl SharedMemory {
 
     fn flink(name: String) -> ResultType<String> {
         let mut dir = crate::platform::user_accessible_folder()?;
-        dir = dir.join(hbb_common::config::APP_NAME.read().unwrap().clone());
+        dir = dir.join(hbb_common::config::runtime_namespace());
         dir = dir.join(SHMEM_PARENT_DIR);
         let parent_created = !dir.exists();
         if parent_created {

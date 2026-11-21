@@ -16,6 +16,14 @@ use std::{
     result::Result,
 };
 
+/// Called only with a bounded, NUL-terminated diagnostic from wf_cliprdr.c.
+#[no_mangle]
+pub unsafe extern "C" fn mdesk_clipboard_trace(message: *const std::os::raw::c_char) {
+    if !message.is_null() {
+        log::info!("[ClipboardFile] pid={} {}", std::process::id(), CStr::from_ptr(message).to_string_lossy());
+    }
+}
+
 extern "system" {
     fn GetClipboardSequenceNumber() -> u32;
     fn IsClipboardFormatAvailable(format: u32) -> i32;
@@ -24,6 +32,21 @@ extern "system" {
     fn GlobalLock(memory: *mut std::ffi::c_void) -> *mut u8;
     fn GlobalUnlock(memory: *mut std::ffi::c_void) -> i32;
     fn GlobalFree(memory: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+}
+
+/// Probe formats without rendering file data through the text/image service.
+pub fn has_file_clipboard() -> bool {
+    unsafe {
+        IsClipboardFormatAvailable(15) != 0
+            || IsClipboardFormatAvailable(RegisterClipboardFormatA(b"FileGroupDescriptorW\0".as_ptr())) != 0
+            || IsClipboardFormatAvailable(RegisterClipboardFormatA(b"FileGroupDescriptor\0".as_ptr())) != 0
+    }
+}
+
+pub(super) fn has_remote_file_clipboard() -> bool {
+    unsafe {
+        IsClipboardFormatAvailable(RegisterClipboardFormatA(b"MDesk.ClipboardFile.Origin.v1\0".as_ptr())) != 0
+    }
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -42,7 +65,6 @@ pub unsafe extern "C" fn mdesk_clipboard_find_first_file(
         Ok(handle)
     }).unwrap_or(denied)
 }
-thread_local! { static METADATA_RESPONSE: std::cell::RefCell<Option<crate::file_stream::Frame>> = const { std::cell::RefCell::new(None) }; }
 
 #[no_mangle]
 pub unsafe extern "C" fn mdesk_clipboard_open_file_for_read(path: *const u16) -> *mut std::ffi::c_void {
@@ -180,7 +202,9 @@ const CHANNEL_RC_NO_MEMORY: u32 = 12;
 /// used by FreeRDP to represent errors.
 const ERROR_INTERNAL_ERROR: u32 = 0x54F;
 
-pub type size_t = ::std::os::raw::c_ulonglong;
+// C size_t follows the pointer width. The file callback uses this by value;
+// hard-coding u64 shifts the following fileNames argument on 32-bit Windows.
+pub type size_t = usize;
 pub type __vcrt_bool = bool;
 pub type wchar_t = ::std::os::raw::c_ushort;
 
@@ -736,6 +760,7 @@ impl CliprdrClientContext {
 
 impl Drop for CliprdrClientContext {
     fn drop(&mut self) {
+        super::windows_source::cancel_all();
         unsafe {
             if FALSE == uninit_cliprdr(&mut *self) {
                 println!("Failed to uninit cliprdr");
@@ -780,10 +805,38 @@ fn ret_to_result(ret: u32) -> Result<(), CliprdrError> {
 }
 
 pub fn empty_clipboard(context: &mut CliprdrClientContext, conn_id: i32) -> bool {
-    unsafe { TRUE == empty_cliprdr(context, conn_id as u32) }
+    let started = std::time::Instant::now();
+    log::info!("[ClipboardFile] stage=cleanup.native.begin pid={} conn={} seq={}",
+        std::process::id(), conn_id, unsafe { GetClipboardSequenceNumber() });
+    let result = unsafe { TRUE == empty_cliprdr(context, conn_id as u32) };
+    log::info!("[ClipboardFile] stage=cleanup.native.posted pid={} conn={} queued={} elapsed_ms={}",
+        std::process::id(), conn_id, result, started.elapsed().as_millis());
+    result
 }
 
 pub fn server_clip_file(
+    context: &mut CliprdrClientContext,
+    conn_id: i32,
+    msg: ClipboardFile,
+) -> u32 {
+    let summary = msg.diagnostic_summary();
+    let started = std::time::Instant::now();
+    if let Some(summary) = &summary {
+        log::info!("[ClipboardFile] stage=dispatch.begin pid={} conn={} seq={} {}",
+            std::process::id(), conn_id, unsafe { GetClipboardSequenceNumber() }, summary);
+    }
+    let ret = server_clip_file_inner(context, conn_id, msg);
+    if let Some(summary) = &summary {
+        log::info!("[ClipboardFile] stage=dispatch.end pid={} conn={} rc={} elapsed_ms={} {}",
+            std::process::id(), conn_id, ret, started.elapsed().as_millis(), summary);
+    } else if ret != 0 || started.elapsed().as_secs() >= 1 {
+        log::warn!("[ClipboardFile] stage=dispatch.slow_or_failed pid={} conn={} rc={} elapsed_ms={}",
+            std::process::id(), conn_id, ret, started.elapsed().as_millis());
+    }
+    ret
+}
+
+fn server_clip_file_inner(
     context: &mut CliprdrClientContext,
     conn_id: i32,
     msg: ClipboardFile,
@@ -804,6 +857,8 @@ pub fn server_clip_file(
                     return 0;
                 }
                 if let Some(data) = crate::file_stream::cached_metadata(conn_id, frame.generation) {
+                    log::info!("[ClipboardFile] stage=metadata.cache_hit conn={} generation={} request={} bytes={}",
+                        conn_id, frame.generation, frame.request_id, data.len());
                     let _ = send_data(
                         conn_id,
                         ClipboardFile::FileStream(crate::file_stream::Frame {
@@ -816,6 +871,8 @@ pub fn server_clip_file(
                     return 0;
                 }
                 if !crate::file_stream::source_is_current(frame.generation, sequence) {
+                    log::warn!("[ClipboardFile] stage=metadata.source_changed conn={} generation={} request={} seq={}",
+                        conn_id, frame.generation, frame.request_id, sequence);
                     let _ = send_data(
                         conn_id,
                         ClipboardFile::FileStream(crate::file_stream::Frame {
@@ -825,9 +882,7 @@ pub fn server_clip_file(
                         }),
                     );
                 } else {
-                    METADATA_RESPONSE.with(|s| *s.borrow_mut() = Some(frame.clone()));
-                    ret = server_format_data_request(context, conn_id, frame.index as i32);
-                    METADATA_RESPONSE.with(|s| s.borrow_mut().take());
+                    ret = super::windows_source::enqueue(context, conn_id, ClipboardFile::FileStream(frame));
                 }
             } else {
                 crate::file_stream::handle(conn_id, frame, sequence);
@@ -879,7 +934,8 @@ pub fn server_clip_file(
             requested_format_id,
         } => {
             log::debug!("server_format_data_request called");
-            ret = server_format_data_request(context, conn_id, requested_format_id);
+            ret = super::windows_source::enqueue(context, conn_id,
+                ClipboardFile::FormatDataRequest { requested_format_id });
             log::debug!(
                 "server_format_data_request called, conn_id {}, requested_format_id {}, return {}",
                 conn_id,
@@ -911,18 +967,10 @@ pub fn server_clip_file(
             clip_data_id,
         } => {
             log::debug!("server_file_contents_request called");
-            ret = server_file_contents_request(
-                context,
-                conn_id,
-                stream_id,
-                list_index,
-                dw_flags,
-                n_position_low,
-                n_position_high,
-                cb_requested,
-                have_clip_data_id,
-                clip_data_id,
-            );
+            ret = super::windows_source::enqueue(context, conn_id, ClipboardFile::FileContentsRequest {
+                stream_id, list_index, dw_flags, n_position_low, n_position_high,
+                cb_requested, have_clip_data_id, clip_data_id,
+            });
             log::debug!("server_file_contents_request called, conn_id {}, stream_id: {}, list_index {}, dw_flags {}, n_position_low {}, n_position_high {}, cb_requested {}, have_clip_data_id {}, clip_data_id {}, return {}",                 conn_id,
                 stream_id,
                 list_index,
@@ -1064,7 +1112,7 @@ pub fn server_format_list_response(
 }
 
 pub fn server_format_data_request(
-    context: &mut CliprdrClientContext,
+    context: *mut CliprdrClientContext,
     conn_id: i32,
     requested_format_id: i32,
 ) -> u32 {
@@ -1076,7 +1124,7 @@ pub fn server_format_data_request(
             dataLen: 0 as UINT32,
             requestedFormatId: requested_format_id as UINT32,
         };
-        if let Some(f) = context.ServerFormatDataRequest {
+        if let Some(f) = (*context).ServerFormatDataRequest {
             f(context, &format_data_request)
         } else {
             ERR_CODE_SERVER_FUNCTION_NONE
@@ -1107,7 +1155,7 @@ pub fn server_format_data_response(
 }
 
 pub fn server_file_contents_request(
-    context: &mut CliprdrClientContext,
+    context: *mut CliprdrClientContext,
     conn_id: i32,
     stream_id: i32,
     list_index: i32,
@@ -1133,7 +1181,7 @@ pub fn server_file_contents_request(
             haveClipDataId: if have_clip_data_id { TRUE } else { FALSE },
             clipDataId: clip_data_id as UINT32,
         };
-        if let Some(f) = context.ServerFileContentsRequest {
+        if let Some(f) = (*context).ServerFileContentsRequest {
             f(context, &file_contents_request)
         } else {
             ERR_CODE_SERVER_FUNCTION_NONE
@@ -1197,6 +1245,9 @@ extern "C" fn notify_callback(conn_id: UINT32, msg: *const NOTIFICATION_MESSAGE)
         };
         match (CStr::from_ptr(msg.msg as _).to_str(), details) {
             (Ok(m), Ok(d)) => {
+                log::warn!("[ClipboardFile] stage=notification pid={} conn={} type={} code={}",
+                    std::process::id(), conn_id, msg.r#type,
+                    if m == "clipboard_wait_response_timeout_tip" { "response_timeout" } else { "other" });
                 let msgtype = format!(
                     "custom-{}-nocancel-nook-hasclose",
                     if msg.r#type == 0 {
@@ -1286,6 +1337,7 @@ extern "C" fn handle_clipboard_files(
         }
     };
     // no need to handle result here
+    if super::windows_source::capture(&data) { return 0; }
     allow_err!(send_data(conn_id as _, data));
 
     0
@@ -1432,30 +1484,11 @@ extern "C" fn client_format_data_response(
         conn_id,
         msg_flags
     );
-    if let Some(frame) = METADATA_RESPONSE.with(|s| s.borrow_mut().take()) {
-        if msg_flags == 1 {
-            crate::file_stream::remember_metadata(conn_id, frame.generation, &format_data);
-        }
-        return match send_data(
-            conn_id,
-            ClipboardFile::FileStream(crate::file_stream::Frame {
-                kind: if msg_flags == 1 {
-                    crate::file_stream::DESCRIPTORS_RESPONSE
-                } else {
-                    crate::file_stream::ERROR
-                },
-                data: format_data,
-                ..frame
-            }),
-        ) {
-            Ok(()) => 0,
-            Err(_) => ERR_CODE_SEND_MSG,
-        };
-    }
     let data = ClipboardFile::FormatDataResponse {
         msg_flags,
         format_data,
     };
+    if super::windows_source::capture(&data) { return 0; }
     match send_data(conn_id, data) {
         Ok(_) => 0,
         Err(e) => {
@@ -1552,6 +1585,7 @@ extern "C" fn client_file_contents_response(
         msg_flags,
         stream_id
     );
+    if super::windows_source::capture(&data) { return 0; }
     match send_data(conn_id, data) {
         Ok(_) => 0,
         Err(e) => {

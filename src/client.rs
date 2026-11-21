@@ -1928,8 +1928,7 @@ impl VideoHandler {
                     self.fail_counter = 0;
                 } else {
                     if self.fail_counter < usize::MAX {
-                        if self.first_frame && self.fail_counter < MAX_DECODE_FAIL_COUNTER {
-                            log::error!("decode first frame failed");
+                        if self.first_frame || self.decoder.format() == CodecFormat::DesktopRegions {
                             self.fail_counter = MAX_DECODE_FAIL_COUNTER;
                         } else {
                             self.fail_counter += 1;
@@ -2442,6 +2441,7 @@ pub struct LoginConfigHandler {
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
+    authenticated_peer_key: Option<Vec<u8>>,
     password: Vec<u8>, // remember password for reconnect
     pub remember: bool,
     config: PeerConfig,
@@ -2639,6 +2639,9 @@ impl LoginConfigHandler {
         let mut config = self.load_config();
         if v == self.get_option(&k) {
             return;
+        }
+        if k == hbb_common::config::keys::OPTION_DESKTOP_REGION_UPDATES {
+            self.mark_unsupported.retain(|format| *format != CodecFormat::DesktopRegions);
         }
         config.options.insert(k, v);
         self.save_config(config);
@@ -3003,12 +3006,20 @@ impl LoginConfigHandler {
     }
 
     pub fn get_supported_decoding(&self) -> SupportedDecoding {
-        Decoder::supported_decodings(
+        let mut decoding = Decoder::supported_decodings(
             Some(&self.id),
             use_texture_render(),
             self.adapter_luid,
             &self.mark_unsupported,
-        )
+        );
+        decoding.request_desktop_regions = self.desktop_regions_requested();
+        decoding
+    }
+
+    fn desktop_regions_requested(&self) -> bool {
+        self.config.options.get(hbb_common::config::keys::OPTION_DESKTOP_REGION_UPDATES)
+            .is_some_and(|value| value == "Y")
+            && !self.mark_unsupported.contains(&CodecFormat::DesktopRegions)
     }
 
     /// Parse the image quality option.
@@ -3461,12 +3472,7 @@ impl LoginConfigHandler {
     }
 
     pub fn update_supported_decodings(&self) -> Message {
-        let decoding = scrap::codec::Decoder::supported_decodings(
-            Some(&self.id),
-            use_texture_render(),
-            self.adapter_luid,
-            &self.mark_unsupported,
-        );
+        let decoding = self.get_supported_decoding();
         let mut misc = Misc::new();
         misc.set_option(OptionMessage {
             supported_decoding: hbb_common::protobuf::MessageField::some(decoding),
@@ -4462,14 +4468,30 @@ async fn send_login(
     password: Vec<u8>,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    send_login_with_proof(lc, os_username, os_password, password, None, peer).await
+}
+
+async fn send_login_with_proof(
+    lc: Arc<RwLock<LoginConfigHandler>>,
+    os_username: String,
+    os_password: String,
+    password: Vec<u8>,
+    credential_proof: Option<Vec<u8>>,
+    peer: &mut Stream,
+) -> ResultType<()> {
     let session = lc.read().unwrap().session_id.to_string();
     let mut diagnostic = crate::connection_diagnostics::Span::new("controller", &session, "login.send");
     camera_login_checkpoint(&lc, "login.send.begin", format_args!(""));
     prepare_connection_intent(lc.clone()).await?;
-    let msg_out = lc
+    let mut msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
+    if let Some(proof) = credential_proof {
+        if let Some(message::Union::LoginRequest(lr)) = msg_out.union.as_mut() {
+            lr.credential_proof = proof.into();
+        }
+    }
     peer.send(&msg_out).await?;
     camera_login_checkpoint(&lc, "login.send.end", format_args!("result=ok"));
     diagnostic.success();
@@ -4566,6 +4588,11 @@ pub async fn handle_login_from_ui(
 ) -> ResultType<()> {
     camera_login_checkpoint(&lc, "password.confirmed", format_args!("input_present={} remember={}", !password.is_empty(), remember));
     lc.write().unwrap().remember = remember;
+    let credential_proof = {
+        let state = lc.read().unwrap();
+        hbb_common::credential_auth::seal(password.as_bytes(), &state.hash,
+            if peer.is_secured() { state.authenticated_peer_key.as_deref() } else { None })?
+    };
     let mut hash_password = if password.is_empty() {
         if remember {
             let mut password2 = lc.read().unwrap().password.clone();
@@ -4593,7 +4620,7 @@ pub async fn handle_login_from_ui(
     hasher2.update(&lc.read().unwrap().hash.challenge);
     hash_password = hasher2.finalize()[..].to_vec();
 
-    send_login(lc.clone(), os_username, os_password, hash_password, peer).await
+    send_login_with_proof(lc.clone(), os_username, os_password, hash_password, credential_proof, peer).await
 }
 
 async fn send_switch_login_request(

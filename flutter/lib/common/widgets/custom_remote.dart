@@ -92,7 +92,8 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
   }
 
   void _initializeLoggedInData() {
-    if (!mounted || !gFFI.userModel.isLogin || _autoRefreshTimer != null) {
+    if (!mounted || !gFFI.userModel.isLogin ||
+        !gFFI.userModel.hasRemotePlan || _autoRefreshTimer != null) {
       return;
     }
     _restoreRemoteSessionCache();
@@ -1800,8 +1801,10 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
         });
       }
 
-      // 유료 사용자 체크
-      if (gFFI.userModel.membershipLevel.value == 'free') {
+      // An unassigned subscription grants no remote features. Keep the existing
+      // free-plan restriction on counselor management as well.
+      final noPlan = !gFFI.userModel.hasRemotePlan;
+      if (noPlan || gFFI.userModel.membershipLevel.value == 'free') {
         return Center(
           child: Column(
             mainAxisAlignment: MainAxisAlignment.center,
@@ -1813,7 +1816,7 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
               ),
               const SizedBox(height: 16),
               Text(
-                '유료 사용자만 사용이 가능합니다',
+                noPlan ? '요금제가 설정되지 않았습니다' : '유료 사용자만 사용이 가능합니다',
                 style: TextStyle(
                   fontSize: 18,
                   fontWeight: FontWeight.bold,
@@ -1822,7 +1825,9 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
               ),
               const SizedBox(height: 8),
               Text(
-                '상담사 관리 및 다이렉트 연결 기능을 사용하시려면\n멤버십을 업그레이드 해주세요.',
+                noPlan
+                    ? '원격 기능을 사용하려면 관리자에게 요금제 설정을 요청해주세요.'
+                    : '상담사 관리 및 다이렉트 연결 기능을 사용하시려면\n멤버십을 업그레이드 해주세요.',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 14,

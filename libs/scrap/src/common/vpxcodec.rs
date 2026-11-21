@@ -130,6 +130,15 @@ impl EncoderApi for VpxEncoder {
                     use cases and also for lower CPU power devices such as mobile.
                     */
                     call_vpx!(vpx_codec_control_(&mut ctx, VP8E_SET_CPUUSED as _, 7,));
+                    if !cfg!(any(target_os = "android", target_os = "ios")) {
+                        // Optimize the same real-time preset for desktop text
+                        // and scrolling rather than camera/film content.
+                        call_vpx!(vpx_codec_control_(
+                            &mut ctx,
+                            VP9E_SET_TUNE_CONTENT as _,
+                            vp9e_tune_content::VP9E_CONTENT_SCREEN as c_int
+                        ));
+                    }
                     // set row level multi-threading
                     /*
                     as some people in comments and below have already commented,
@@ -323,22 +332,7 @@ impl VpxEncoder {
 
     #[inline]
     fn calc_q_values(ratio: f32) -> (u32, u32) {
-        let b = (ratio * 100.0) as u32;
-        let b = std::cmp::min(b, 200);
-        let q_min1 = 36;
-        let q_min2 = 0;
-        let q_max1 = 56;
-        let q_max2 = 37;
-
-        let t = b as f32 / 200.0;
-
-        let mut q_min: u32 = ((1.0 - t) * q_min1 as f32 + t * q_min2 as f32).round() as u32;
-        let mut q_max = ((1.0 - t) * q_max1 as f32 + t * q_max2 as f32).round() as u32;
-
-        q_min = q_min.clamp(q_min2, q_min1);
-        q_max = q_max.clamp(q_max2, q_max1);
-
-        (q_min, q_max)
+        super::codec_policy::vpx_quantizers(ratio)
     }
 
     fn get_yuvfmt(width: u32, height: u32, i444: bool) -> EncodeYuvFormat {

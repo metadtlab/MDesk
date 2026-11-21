@@ -234,6 +234,9 @@ class RustDeskMultiWindowManager {
     String? initialRemoteDir,
     String? initialRemoteSelectedName,
   }) async {
+    if (!await ensureRemoteMembership()) {
+      return MultiWindowCallResult(kInvalidWindowId, null);
+    }
     var params = {
       "type": type.index,
       "id": remoteId,
@@ -372,6 +375,9 @@ class RustDeskMultiWindowManager {
     bool? forceRelay,
     String? connToken,
   }) async {
+    if (!await ensureRemoteMembership()) {
+      return MultiWindowCallResult(kInvalidWindowId, null);
+    }
     // Iterate through terminal windows in reverse order to prioritize
     // the most recently added or used windows, as they are more likely
     // to have an active session.

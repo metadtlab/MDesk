@@ -33,7 +33,6 @@ use hbb_common::{
     get_time, get_version_number,
     message_proto::{option_message::BoolOption, permission_info::Permission},
     password_security as password,
-    sha2::{Digest, Sha256},
     sleep, timeout,
     tokio::{
         net::TcpStream,
@@ -371,6 +370,7 @@ pub struct Connection {
     stream: super::Stream,
     server: super::ServerPtrWeak,
     hash: Hash,
+    credential_auth: Option<hbb_common::credential_auth::HostAuth>,
     read_jobs: Vec<fs::TransferJob>,
     // File-transfer audit state is kept on the controlled host because that is
     // where the connection ticket is available. The controller access token is
@@ -534,12 +534,18 @@ impl Connection {
         let mut diagnostic_first_video = true;
         let mut diagnostic_sample = Instant::now();
         let _raii_id = raii::ConnectionID::new(id);
-        let hash = Hash {
+        // A failed migration must leave the previous password usable. Run the
+        // memory-hard work off the network executor; the salt is never rotated.
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(Config::migrate_permanent_password).await {
+            log::warn!("Permanent credential migration deferred; old credential retained: {err}");
+        }
+        let mut hash = Hash {
             salt: Config::get_salt(),
             challenge: Config::get_auto_password(6),
             approve_mode: password::approve_mode().as_str().to_owned(),
             ..Default::default()
         };
+        let credential_auth = hbb_common::credential_auth::HostAuth::new(&mut hash, &Config::get_key_pair().0);
         let (tx_from_cm_holder, mut rx_from_cm) = mpsc::unbounded_channel::<ipc::Data>();
         // holding tx_from_cm_holder to avoid cpu burning of rx_from_cm.recv when all sender closed
         let tx_from_cm = tx_from_cm_holder.clone();
@@ -575,6 +581,7 @@ impl Connection {
             stream,
             server,
             hash,
+            credential_auth,
             read_jobs: Vec::new(),
             pending_file_audits: HashMap::new(),
             timer: crate::rustdesk_interval(time::interval(SEC30)),
@@ -981,13 +988,24 @@ impl Connection {
                                 _ => {}
                             }
                             // 모든 클립보드 메시지 전송
+                            let clip_summary = clip.diagnostic_summary();
+                            let clip_started = Instant::now();
+                            if let Some(summary) = &clip_summary {
+                                log::info!("[ClipboardFile] stage=network.send.begin conn={} {}", conn.inner.id(), summary);
+                            }
                             if let Err(err) = conn.stream.send(&clip_2_msg(clip)).await {
                                 log::error!("Failed to send clipboard file metadata: {}", err);
+                                log::warn!("[ClipboardFile] stage=network.send.failed conn={} elapsed_ms={} summary={:?}",
+                                    conn.inner.id(), clip_started.elapsed().as_millis(), clip_summary);
                             } else if let Some(info) = clipboard_audit_after_send {
                                 conn.post_clipboard_audit(
                                     info,
                                     EnterpriseClipboardAction::Synced,
                                 );
+                            }
+                            if let Some(summary) = &clip_summary {
+                                log::info!("[ClipboardFile] stage=network.send.end conn={} elapsed_ms={} {}",
+                                    conn.inner.id(), clip_started.elapsed().as_millis(), summary);
                             }
                         }
                         ipc::Data::PrivacyModeState((_, state, impl_key)) => {
@@ -1332,9 +1350,6 @@ impl Connection {
             conn.lr.my_id.clone(),
         );
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
-        if conn.authorized {
-            password::update_temporary_password();
-        }
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
             raii::AuthedConnID::check_remove_session(conn.inner.id(), conn.session_key());
@@ -2489,7 +2504,7 @@ impl Connection {
         if self.authorized {
             return;
         }
-        if self.require_2fa.is_some() && !self.is_recent_session(true) && !self.from_switch {
+        if self.require_2fa.is_some() && !self.is_recent_session(true).await && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
                 let bot = match bot {
@@ -2526,6 +2541,9 @@ impl Connection {
             return;
         }
         self.authorized = true;
+        // Rotate only after authorization (including 2FA). Reconnects and
+        // auxiliary connections keep using the password cached in SESSIONS.
+        password::update_temporary_password();
         if self.view_camera {
             crate::camera_diagnostics::checkpoint(self.lr.session_id, "login.authorized", format_args!("connection={}", self.inner.id()));
         }
@@ -2636,6 +2654,7 @@ impl Connection {
         #[cfg(target_os = "windows")]
         {
             platform_additions.insert("log_analysis_v1".into(), json!(true));
+            platform_additions.insert("desktop_region_updates".into(), json!(true));
             platform_additions.insert("log_analysis_events_v1".into(), json!(true));
             platform_additions.insert("device_remote_launch_v1".into(), json!(true));
             platform_additions.insert(
@@ -3286,17 +3305,18 @@ impl Connection {
         );
     }
 
-    fn validate_one_password(&self, password: String) -> bool {
-        if password.len() == 0 {
-            return false;
+    async fn validate_one_password(&self, password: String) -> bool {
+        if !self.lr.credential_proof.is_empty() {
+            // Open only while validating, so approval waits and early returns
+            // never retain the plaintext for the lifetime of the connection.
+            let Some(proof) = self.credential_auth.as_ref()
+                .and_then(|auth| auth.open(&self.lr.credential_proof).ok()) else { return false; };
+            return tokio::task::spawn_blocking(move ||
+                hbb_common::credentials::verify_password(&password, &proof.0)
+            ).await.unwrap_or(false);
         }
-        let mut hasher = Sha256::new();
-        hasher.update(&password);
-        hasher.update(&self.hash.salt);
-        let mut hasher2 = Sha256::new();
-        hasher2.update(&hasher.finalize()[..]);
-        hasher2.update(&self.hash.challenge);
-        hasher2.finalize()[..] == self.lr.password[..]
+        hbb_common::credentials::verify_challenge(&password, &self.hash.salt,
+            &self.hash.challenge, &self.lr.password)
     }
 
     async fn validate_password(&mut self) -> Result<AccessAuthMethod, PasswordValidationError> {
@@ -3318,7 +3338,7 @@ impl Connection {
 
         // Other enabled credentials may still succeed. A service failure must
         // not be reported as an incorrect registered-user password.
-        self.validate_builtin_password().map_err(|reason| {
+        self.validate_builtin_password().await.map_err(|reason| {
             if registration_unavailable {
                 PasswordValidationError::RegistrationServiceUnavailable
             } else {
@@ -3327,7 +3347,7 @@ impl Connection {
         })
     }
 
-    fn validate_builtin_password(&self) -> Result<AccessAuthMethod, String> {
+    async fn validate_builtin_password(&self) -> Result<AccessAuthMethod, String> {
         let is_portable = crate::is_running_portable();
         log::info!("포터블 모드: {}", is_portable);
 
@@ -3336,7 +3356,7 @@ impl Connection {
             if password::permanent_enabled() {
                 let permanent_password = Config::get_permanent_password();
                 log::info!("고정 비밀번호 설정됨: {}", !permanent_password.is_empty());
-                if !permanent_password.is_empty() && self.validate_one_password(permanent_password)
+                if !permanent_password.is_empty() && self.validate_one_password(permanent_password).await
                 {
                     log::info!("★★★ 고정 비밀번호로 인증 성공 ★★★");
                     return Ok(AccessAuthMethod::PermanentPassword);
@@ -3346,7 +3366,7 @@ impl Connection {
             if password::temporary_enabled() {
                 let password = password::temporary_password();
                 log::info!("일회용 비밀번호 길이: {}", password.len());
-                if self.validate_one_password(password.clone()) {
+                if self.validate_one_password(password.clone()).await {
                     log::info!("★★★ 일회용 비밀번호로 인증 성공 ★★★");
                     raii::AuthedConnID::update_or_insert_session(
                         self.session_key(),
@@ -3367,7 +3387,7 @@ impl Connection {
         if password::temporary_enabled() {
             let password = password::temporary_password();
             log::info!("일회용 비밀번호 활성화됨, 길이: {}", password.len());
-            if self.validate_one_password(password.clone()) {
+            if self.validate_one_password(password.clone()).await {
                 log::info!("★★★ 일회용 비밀번호로 인증 성공 ★★★");
                 raii::AuthedConnID::update_or_insert_session(
                     self.session_key(),
@@ -3386,7 +3406,7 @@ impl Connection {
         if password::permanent_enabled() {
             let permanent_password = Config::get_permanent_password();
             log::info!("고정 비밀번호 설정됨: {}", !permanent_password.is_empty());
-            if self.validate_one_password(permanent_password) {
+            if self.validate_one_password(permanent_password).await {
                 log::info!("★★★ 고정 비밀번호로 인증 성공 ★★★");
                 return Ok(AccessAuthMethod::PermanentPassword);
             }
@@ -3427,6 +3447,33 @@ impl Connection {
             })?;
         #[cfg(not(target_os = "linux"))]
         let registered_users_json = LocalConfig::get_option_from_file("registered_remote_users");
+        let original = registered_users_json.clone();
+        let migration_salt = self.hash.salt.clone();
+        let registered_users_json = match tokio::task::spawn_blocking(move || {
+            if !Config::has_persisted_salt(&migration_salt) {
+                hbb_common::bail!("host salt has not been persisted");
+            }
+            hbb_common::credentials::migrate_registered(&original, &migration_salt)
+        }).await {
+            Ok(Ok(updated)) if updated != registered_users_json => {
+                #[cfg(target_os = "linux")]
+                let committed = crate::registered_remote_users::commit_credentials(&registered_users_json, &updated).await;
+                #[cfg(not(target_os = "linux"))]
+                let committed = LocalConfig::commit_registered_users(&registered_users_json, &updated);
+                match committed {
+                    Ok(()) => updated,
+                    Err(err) => {
+                        log::warn!("Registered credential migration deferred; existing data retained: {err}");
+                        registered_users_json
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                log::warn!("Registered credential migration deferred; existing data retained: {err}");
+                registered_users_json
+            }
+            _ => registered_users_json,
+        };
         log::info!(
             "[RemoteUser] registered_remote_users 값 길이: {}",
             registered_users_json.len()
@@ -3534,7 +3581,7 @@ impl Connection {
                 idx + 1,
                 users.len()
             );
-            if self.validate_one_password(decrypted_password.clone()) {
+            if self.validate_one_password(decrypted_password.clone()).await {
                 log::info!(
                     "[RemoteUser] ★★★ 인증 성공 (복호화된 암호) - 사용자: {} ({}) ★★★",
                     user_name,
@@ -3555,7 +3602,7 @@ impl Connection {
                     idx + 1,
                     users.len()
                 );
-                if self.validate_one_password(encrypted_password.to_string()) {
+                if self.validate_one_password(encrypted_password.to_string()).await {
                     log::info!(
                         "[RemoteUser] ★★★ 인증 성공 (평문 암호) - 사용자: {} ({}) ★★★",
                         user_name,
@@ -3595,6 +3642,7 @@ impl Connection {
     /// 2차: 레거시 XOR + Base64 복호화 시도 (하위호환)
     /// 3차: 평문으로 간주
     fn decrypt_connection_password(&self, encrypted: &str) -> String {
+        if hbb_common::credentials::is_record(encrypted) { return encrypted.to_owned(); }
         use hbb_common::password_security::decrypt_str_or_original;
 
         if encrypted.is_empty() {
@@ -3642,7 +3690,7 @@ impl Connection {
         encrypted.to_string()
     }
 
-    fn is_recent_session(&mut self, tfa: bool) -> bool {
+    async fn is_recent_session(&mut self, tfa: bool) -> bool {
         SESSIONS
             .lock()
             .unwrap()
@@ -3656,7 +3704,7 @@ impl Connection {
         if let Some(session) = session {
             if !self.lr.password.is_empty()
                 && (tfa && session.tfa
-                    || !tfa && self.validate_one_password(session.random_password.clone()))
+                    || !tfa && self.validate_one_password(session.random_password.clone()).await)
             {
                 log::info!("is recent session");
                 return true;
@@ -3755,10 +3803,13 @@ impl Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn try_start_cm_ipc(&mut self) {
         if let Some(p) = self.start_cm_ipc_para.take() {
+            let conn_id = self.inner.id();
             tokio::spawn(async move {
+                let bridge_started = Instant::now();
                 #[cfg(windows)]
                 let tx_from_cm_clone = p.tx_from_cm.clone();
                 if let Err(err) = start_ipc(
+                    conn_id,
                     p.rx_to_cm,
                     p.tx_from_cm,
                     p.rx_desktop_ready,
@@ -3766,6 +3817,8 @@ impl Connection {
                 )
                 .await
                 {
+                    log::warn!("[ClipboardFile] stage=cm.bridge.exit pid={} conn={} elapsed_ms={} reason={}",
+                        std::process::id(), conn_id, bridge_started.elapsed().as_millis(), crate::connection_diagnostics::error_kind(&err.to_string()));
                     log::warn!("ipc to connection manager exit: {}", err);
                     // https://github.com/rustdesk/rustdesk-server-pro/discussions/382#discussioncomment-10525725, cm may start failed
                     #[cfg(windows)]
@@ -3986,7 +4039,7 @@ impl Connection {
                         .await;
                 }
                 return true;
-            } else if self.is_recent_session(false) {
+            } else if self.is_recent_session(false).await {
                 if err_msg.is_empty() {
                     self.log_access_audit(
                         "SUCCESS",
@@ -4039,7 +4092,8 @@ impl Connection {
                     .await;
                 }
             } else {
-                match self.validate_password().await {
+                let validation = self.validate_password().await;
+                match validation {
                     Ok(method) => {
                         if let Some(remaining) = self.update_password_failure(true) {
                             self.send_password_lockout(remaining).await;
@@ -4562,6 +4616,9 @@ impl Connection {
                     } else if let Some(clip) = msg_2_clip(clip) {
                         #[cfg(target_os = "windows")]
                         {
+                            if let Some(summary) = clip.diagnostic_summary() {
+                                log::info!("[ClipboardFile] stage=network.received conn={} {}", self.inner.id(), summary);
+                            }
                             self.send_to_cm(ipc::Data::ClipboardFile(clip));
                         }
                         #[cfg(feature = "unix-file-copy-paste")]
@@ -5182,9 +5239,16 @@ impl Connection {
                                 && current_process_sid != sid
                                 && sessions.iter().any(|e| e.sid == sid)
                             {
-                                std::thread::spawn(move || {
-                                    let _ = ipc::connect_to_user_session(Some(sid));
-                                });
+                                log::info!(
+                                    "Windows session handoff requested: {} -> {}",
+                                    current_process_sid,
+                                    sid
+                                );
+                                if let Err(err) = ipc::connect_to_user_session(sid).await {
+                                    log::warn!("Windows session handoff failed: {}", err);
+                                    self.send_close_reason_no_retry(ipc::WINDOWS_SESSION_SWITCH_FAILED)
+                                        .await;
+                                }
                                 return false;
                             }
                             if self.file_transfer.is_some() {
@@ -6551,6 +6615,7 @@ impl Connection {
         };
         if usable.vp8 != last.vp8
             || usable.av1 != last.av1
+            || usable.pyrowave != last.pyrowave
             || usable.h264 != last.h264
             || usable.h265 != last.h265
         {
@@ -6558,6 +6623,7 @@ impl Connection {
             let supported_encoding = SupportedEncoding {
                 vp8: usable.vp8,
                 av1: usable.av1,
+                pyrowave: usable.pyrowave,
                 h264: usable.h264,
                 h265: usable.h265,
                 ..last.clone()
@@ -7132,24 +7198,12 @@ pub fn insert_switch_sides_uuid(id: String, uuid: uuid::Uuid) {
         .insert(id, (tokio::time::Instant::now(), uuid));
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-// IPC bootstrap summary:
-// - Resolve target CM socket (headless/non-headless, optional UID-scoped path on Linux).
-// - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
-async fn start_ipc(
-    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
-    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+#[cfg(not(any(windows, target_os = "android", target_os = "ios")))]
+async fn connect_cm_unix(
+    conn_id: i32,
     mut _rx_desktop_ready: mpsc::Receiver<()>,
-    tx_stream_ready: mpsc::Sender<()>,
-) -> ResultType<()> {
-    use hbb_common::anyhow::anyhow;
-
-    loop {
-        if !crate::platform::is_prelogin() {
-            break;
-        }
-        sleep(1.).await;
-    }
+    bridge_started: Instant,
+) -> ResultType<ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>> {
     #[cfg(target_os = "linux")]
     let headless_cm = crate::is_server()
         && crate::platform::is_headless_allowed()
@@ -7158,9 +7212,12 @@ async fn start_ipc(
     let headless_cm = false;
     let mut stream = None;
     if !headless_cm {
+        log::info!("[ClipboardFile] stage=cm.pipe.connect.begin conn={}", conn_id);
         if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
             stream = Some(s);
         }
+        log::info!("[ClipboardFile] stage=cm.pipe.connect.end conn={} connected={} elapsed_ms={}",
+            conn_id, stream.is_some(), bridge_started.elapsed().as_millis());
     }
     if stream.is_none() {
         #[allow(unused_mut)]
@@ -7229,6 +7286,8 @@ async fn start_ipc(
             }
         }
         if stream.is_none() {
+            log::info!("[ClipboardFile] stage=cm.launch.begin conn={} elapsed_ms={}",
+                conn_id, bridge_started.elapsed().as_millis());
             let run_done;
             if crate::platform::is_root() {
                 let mut res = Ok(None);
@@ -7267,7 +7326,11 @@ async fn start_ipc(
                     .unwrap()
                     .push(crate::run_me(args)?);
             }
-            for _ in 0..20 {
+            log::info!("[ClipboardFile] stage=cm.launch.end conn={} elapsed_ms={}",
+                conn_id, bridge_started.elapsed().as_millis());
+            for attempt in 0..20 {
+                log::info!("[ClipboardFile] stage=cm.pipe.retry conn={} attempt={} elapsed_ms={}",
+                    conn_id, attempt + 1, bridge_started.elapsed().as_millis());
                 sleep(0.3).await;
                 #[cfg(target_os = "linux")]
                 {
@@ -7287,11 +7350,46 @@ async fn start_ipc(
         }
     }
     if stream.is_none() {
+        log::warn!("[ClipboardFile] stage=cm.pipe.failed conn={} elapsed_ms={}",
+            conn_id, bridge_started.elapsed().as_millis());
         bail!("Failed to connect to connection manager");
     }
 
+    stream.ok_or_else(|| anyhow!("none stream"))
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn start_ipc(
+    conn_id: i32,
+    mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
+    tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
+    _rx_desktop_ready: mpsc::Receiver<()>,
+    tx_stream_ready: mpsc::Sender<()>,
+) -> ResultType<()> {
+    let bridge_started = Instant::now();
+    log::info!("[ClipboardFile] stage=cm.bridge.begin pid={} conn={}", std::process::id(), conn_id);
+    loop {
+        if !crate::platform::is_prelogin() {
+            break;
+        }
+        tokio::select! {
+            _ = tx_from_cm.closed() => return Ok(()),
+            _ = sleep(1.) => {}
+        }
+    }
+    log::info!("[ClipboardFile] stage=cm.bridge.desktop_ready pid={} conn={} elapsed_ms={}",
+        std::process::id(), conn_id, bridge_started.elapsed().as_millis());
+    #[cfg(windows)]
+    let mut stream = tokio::select! {
+        biased;
+        _ = tx_from_cm.closed() => return Ok(()),
+        result = super::cm_startup::connect(conn_id) => result?,
+    };
+    #[cfg(not(windows))]
+    let mut stream = connect_cm_unix(conn_id, _rx_desktop_ready, bridge_started).await?;
+    log::info!("[ClipboardFile] stage=cm.pipe.connected conn={} elapsed_ms={}",
+        conn_id, bridge_started.elapsed().as_millis());
     let _res = tx_stream_ready.send(()).await;
-    let mut stream = stream.ok_or(anyhow!("none stream"))?;
     loop {
         tokio::select! {
             res = stream.next() => {
@@ -8323,6 +8421,88 @@ mod raii {
 mod test {
     #[allow(unused)]
     use super::*;
+
+    #[test]
+    fn temporary_password_rotation_preserves_session_credentials() {
+        // Config and password state are process-wide. Use a separate test
+        // process/profile so this test cannot change a running user's settings.
+        const CHILD: &str = "MDESK_PASSWORD_ROTATION_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::connection::test::temporary_password_rotation_preserves_session_credentials",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        *config::APP_NAME.write().unwrap() = format!(
+            "mdesk-password-rotation-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        config::HARD_SETTINGS
+            .write()
+            .unwrap()
+            .insert("password".into(), "permanent-test-password".into());
+        config::OVERWRITE_SETTINGS
+            .write()
+            .unwrap()
+            .insert("approve-mode".into(), "password".into());
+        let key = SessionKey {
+            peer_id: "test-peer".into(),
+            name: "test-controller".into(),
+            session_id: 42,
+        };
+        // Longer than any generated OTP, so the change assertion is deterministic.
+        let original = "previously-authenticated-temporary-password".to_owned();
+        *password::TEMPORARY_PASSWORD.write().unwrap() = original.clone();
+        raii::AuthedConnID::update_or_insert_session(
+            key.clone(),
+            Some(original.clone()),
+            Some(false),
+        );
+        raii::AuthedConnID::set_session_2fa(key.clone());
+        let last_recv_time = SESSIONS.lock().unwrap()[&key].last_recv_time.clone();
+
+        for method in [
+            "use-temporary-password",
+            "use-permanent-password",
+            "use-both-passwords",
+        ] {
+            config::OVERWRITE_SETTINGS
+                .write()
+                .unwrap()
+                .insert("verification-method".into(), method.into());
+            password::update_temporary_password();
+            assert_ne!(password::temporary_password(), original);
+            let session = SESSIONS.lock().unwrap()[&key].clone();
+            assert_eq!(session.random_password, original);
+            assert!(session.tfa, "rotation must preserve completed 2FA");
+            assert!(Arc::ptr_eq(&session.last_recv_time, &last_recv_time));
+            let mut different_session = key.clone();
+            different_session.session_id += 1;
+            assert!(!SESSIONS.lock().unwrap().contains_key(&different_session));
+            assert_eq!(Config::get_permanent_password(), "permanent-test-password");
+            assert_eq!(Config::get_option("verification-method"), method);
+            assert_eq!(password::approve_mode(), password::ApproveMode::Password);
+            assert!(!password::requires_manual_approval(
+                password::approve_mode(),
+                password::has_valid_password()
+            ));
+        }
+        SESSIONS.lock().unwrap().remove(&key);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -17,6 +17,7 @@ pub enum RegistryMessage {
     Get,
     Set(String),
     Migrate(String),
+    CompareAndSet(String, String),
     Value(Option<String>),
     Error(String),
 }
@@ -25,7 +26,7 @@ impl RegistryMessage {
     pub fn allowed(&self, may_write: bool) -> bool {
         match self {
             Self::Get => true,
-            Self::Set(_) | Self::Migrate(_) => may_write,
+            Self::Set(_) | Self::Migrate(_) | Self::CompareAndSet(_, _) => may_write,
             Self::Value(_) | Self::Error(_) => false,
         }
     }
@@ -107,6 +108,12 @@ impl RegistryStore {
     // list is a tombstone: stale user/greeter files must never restore deletions.
     pub fn apply(&self, request: RegistryMessage) -> io::Result<Option<String>> {
         match request {
+            RegistryMessage::CompareAndSet(expected, updated) => {
+                if self.load()?.unwrap_or_default() != expected {
+                    return Err(io::Error::new(io::ErrorKind::Other, "registered users changed; reload before saving"));
+                }
+                self.apply(RegistryMessage::Set(updated))
+            }
             RegistryMessage::Get => self.load(),
             RegistryMessage::Migrate(json) => {
                 if let Some(current) = self.load()? {

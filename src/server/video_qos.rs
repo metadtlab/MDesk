@@ -16,8 +16,9 @@ c. second timeout / TestDelay receive => update real fps to the minimum fps from
 ratio adjust:
 a. user set image quality => update to the maximum ratio of the latest quality
 b. 3 seconds timeout => update ratio according to network delay
-    When network delay < DELAY_THRESHOLD_150MS, increase ratio, max 150kbps;
-    When network delay >= DELAY_THRESHOLD_150MS, decrease ratio;
+    Office presets recover up to 500kbps per interval with bounded motion headroom.
+    Mild congestion first lowers FPS; persistent/severe congestion lowers ratio.
+    Low/Custom presets retain the original 150kbps recovery policy.
 
 adjust between FPS and ratio:
     When network delay < DELAY_THRESHOLD_150MS, fps is always higher than the minimum fps, and ratio is increasing;
@@ -38,6 +39,9 @@ const BR_MAX: f32 = 40.0; // 2000 * 2 / 100
 const BR_MIN: f32 = 0.2;
 const BR_MIN_HIGH_RESOLUTION: f32 = 0.1; // For high resolution, BR_MIN is still too high, so we set a lower limit
 const MAX_BR_MULTIPLE: f32 = 1.0;
+const OFFICE_MOTION_MULTIPLE: f32 = 1.25;
+const OFFICE_MIN_MULTIPLE: f32 = 0.7;
+const OFFICE_CONGESTION_GRACE: usize = 2; // two 3-second intervals
 
 const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
@@ -111,6 +115,7 @@ pub struct VideoQoS {
     adjust_ratio_instant: Instant,
     abr_config: bool,
     new_user_instant: Instant,
+    congested_intervals: usize,
 }
 
 impl Default for VideoQoS {
@@ -124,6 +129,7 @@ impl Default for VideoQoS {
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             new_user_instant: Instant::now(),
+            congested_intervals: 0,
         }
     }
 }
@@ -234,6 +240,7 @@ impl VideoQoS {
             user.quality = quality;
             // update ratio directly
             self.ratio = self.latest_quality().ratio();
+            self.congested_intervals = 0;
         }
     }
 
@@ -424,9 +431,15 @@ impl VideoQoS {
         };
 
         let target_quality = self.latest_quality();
-        let target_ratio = self.latest_quality().ratio();
+        let target_ratio = target_quality.ratio();
+        let protect_text = target_quality.protect_text();
         let current_ratio = self.ratio;
         let current_bitrate = self.bitrate();
+        if max_delay >= DELAY_THRESHOLD_150MS {
+            self.congested_intervals = self.congested_intervals.saturating_add(1);
+        } else {
+            self.congested_intervals = 0;
+        }
 
         // Calculate minimum ratio for high resolution (1Mbps baseline)
         let ratio_1mbps = if current_bitrate > 0 {
@@ -435,15 +448,20 @@ impl VideoQoS {
             None
         };
 
-        // Calculate ratio for adding 150kbps bandwidth
-        let ratio_add_150kbps = if current_bitrate > 0 {
-            Some((current_bitrate + 150) as f32 * current_ratio / current_bitrate as f32)
+        // Recover detail faster after scrolling/congestion, without an unbounded
+        // bandwidth jump. This is an encoder target, not measured link capacity.
+        let recovery_kbps = if protect_text { 500 } else { 150 };
+        let ratio_recovery_limit = if current_bitrate > 0 {
+            Some(
+                current_bitrate.saturating_add(recovery_kbps) as f32 * current_ratio
+                    / current_bitrate as f32,
+            )
         } else {
             None
         };
 
         // Set minimum ratio based on quality mode
-        let min = match target_quality {
+        let mut min = match target_quality {
             Quality::Best => {
                 // For Best quality, ensure minimum 1Mbps for high resolution
                 let mut min = BR_BEST / 2.5;
@@ -466,22 +484,33 @@ impl VideoQoS {
             Quality::Low => BR_MIN_HIGH_RESOLUTION,
             Quality::Custom(_) => BR_MIN_HIGH_RESOLUTION,
         };
-        let max = target_ratio * MAX_BR_MULTIPLE;
+        if protect_text && max_delay < 300 {
+            // Do not turn a short delay spike into unreadable text. If severe
+            // congestion already lowered quality, recover gradually, not via a
+            // sudden clamp up to the office floor.
+            min = min.max((target_ratio * OFFICE_MIN_MULTIPLE).min(current_ratio));
+        }
+        let max = target_ratio
+            * if protect_text {
+                OFFICE_MOTION_MULTIPLE
+            } else {
+                MAX_BR_MULTIPLE
+            };
 
         let mut v = current_ratio;
 
         // Adjust ratio based on network delay thresholds
         if max_delay < 50 {
             if dynamic_screen {
-                v = current_ratio * 1.15;
+                v = current_ratio * if protect_text { 1.25 } else { 1.15 };
             }
         } else if max_delay < 100 {
             if dynamic_screen {
-                v = current_ratio * 1.1;
+                v = current_ratio * if protect_text { 1.15 } else { 1.1 };
             }
         } else if max_delay < DELAY_THRESHOLD_150MS {
             if dynamic_screen {
-                v = current_ratio * 1.05;
+                v = current_ratio * if protect_text { 1.1 } else { 1.05 };
             }
         } else if max_delay < 200 {
             v = current_ratio * 0.95;
@@ -493,13 +522,25 @@ impl VideoQoS {
             v = current_ratio * 0.8;
         }
 
+        if protect_text {
+            if (DELAY_THRESHOLD_150MS..300).contains(&max_delay)
+                && self.congested_intervals <= OFFICE_CONGESTION_GRACE
+            {
+                // user_network_delay has already reduced FPS. Allow it to
+                // drain the queue before reducing the detail in every frame.
+                v = current_ratio;
+            } else if max_delay < DELAY_THRESHOLD_150MS && !dynamic_screen {
+                v = v.min(target_ratio);
+            }
+        }
+
         // Limit quality increase rate for better stability
-        if let Some(ratio_add_150kbps) = ratio_add_150kbps {
-            if v > ratio_add_150kbps
-                && ratio_add_150kbps > current_ratio
+        if let Some(ratio_recovery_limit) = ratio_recovery_limit {
+            if v > ratio_recovery_limit
+                && ratio_recovery_limit > current_ratio
                 && current_ratio >= BR_SPEED
             {
-                v = ratio_add_150kbps;
+                v = ratio_recovery_limit;
             }
         }
 
@@ -591,5 +632,167 @@ impl RttCalculator {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn office_qos(quality: Quality) -> VideoQoS {
+        let mut qos = VideoQoS::default();
+        qos.users.insert(
+            1,
+            UserData {
+                quality: Some((1, quality)),
+                ..Default::default()
+            },
+        );
+        qos.new_display("display0".into());
+        qos.set_support_changing_quality("display0", true);
+        qos.ratio = quality.ratio();
+        qos.new_user_instant = Instant::now() - Duration::from_secs(10);
+        set_delay(&mut qos, 20);
+        store_software_bitrate(&mut qos);
+        qos
+    }
+
+    fn set_delay(qos: &mut VideoQoS, delay: u32) {
+        let user = qos.users.get_mut(&1).unwrap();
+        user.delay = UserDelay::default();
+        user.delay.add_delay(delay);
+        user.delay.fps = Some(30);
+    }
+
+    fn store_software_bitrate(qos: &mut VideoQoS) {
+        // FHD software encoder target; exercise the production controller,
+        // updating its bitrate observation just as check_qos does.
+        qos.store_bitrate((2073.0 * qos.ratio) as u32);
+    }
+
+    #[test]
+    fn healthy_scroll_has_bounded_headroom_and_no_fps_penalty() {
+        let mut qos = office_qos(Quality::Balanced);
+        if !Quality::Balanced.protect_text() {
+            return;
+        }
+        qos.fps = 30;
+        for _ in 0..20 {
+            let previous = qos.bitrate() as f32;
+            qos.adjust_ratio(true);
+            store_software_bitrate(&mut qos);
+            assert!(qos.bitrate() as f32 <= previous + 501.0);
+            assert!(qos.ratio <= BR_BALANCED * OFFICE_MOTION_MULTIPLE);
+            assert_eq!(qos.fps(), 30);
+        }
+        assert!((qos.ratio - BR_BALANCED * OFFICE_MOTION_MULTIPLE).abs() < 0.001);
+        qos.adjust_ratio(false);
+        assert_eq!(qos.ratio, BR_BALANCED);
+    }
+
+    #[test]
+    fn short_delay_spike_reduces_fps_before_text_quality() {
+        let mut qos = office_qos(Quality::Balanced);
+        if !Quality::Balanced.protect_text() {
+            return;
+        }
+        qos.fps = 30;
+        set_delay(&mut qos, 200);
+        qos.user_network_delay(1, 200);
+        assert!(qos.fps() < 30);
+        for _ in 0..OFFICE_CONGESTION_GRACE {
+            qos.adjust_ratio(true);
+            assert_eq!(qos.ratio, BR_BALANCED);
+        }
+        qos.adjust_ratio(true);
+        assert!(qos.ratio < BR_BALANCED);
+    }
+
+    #[test]
+    fn sustained_mild_congestion_preserves_text_floor() {
+        for quality in [Quality::Balanced, Quality::Best] {
+            if !quality.protect_text() {
+                continue;
+            }
+            let mut qos = office_qos(quality);
+            set_delay(&mut qos, 250);
+            for _ in 0..60 {
+                qos.adjust_ratio(true);
+                store_software_bitrate(&mut qos);
+            }
+            assert!((qos.ratio - quality.ratio() * OFFICE_MIN_MULTIPLE).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn severe_congestion_can_escape_floor_and_recover_gradually() {
+        let mut qos = office_qos(Quality::Balanced);
+        if !Quality::Balanced.protect_text() {
+            return;
+        }
+        set_delay(&mut qos, 600);
+        qos.adjust_ratio(true);
+        assert!(qos.ratio < BR_BALANCED); // no grace period at severe delay
+        for _ in 0..30 {
+            qos.adjust_ratio(true);
+            store_software_bitrate(&mut qos);
+        }
+        assert!(qos.ratio < BR_BALANCED * OFFICE_MIN_MULTIPLE);
+        let reduced = qos.ratio;
+        set_delay(&mut qos, 20);
+        qos.adjust_ratio(true);
+        assert!(qos.ratio > reduced);
+        assert!(qos.ratio <= reduced * 1.25 + 0.001);
+        for _ in 0..30 {
+            store_software_bitrate(&mut qos);
+            qos.adjust_ratio(true);
+        }
+        assert!((qos.ratio - BR_BALANCED * OFFICE_MOTION_MULTIPLE).abs() < 0.001);
+    }
+
+    #[test]
+    fn slow_viewer_is_not_hidden_by_fast_viewer() {
+        let mut qos = office_qos(Quality::Balanced);
+        let mut slow = UserData::default();
+        slow.delay.add_delay(600);
+        qos.users.insert(2, slow);
+        qos.adjust_ratio(true);
+        assert!(qos.ratio < BR_BALANCED);
+    }
+
+    #[test]
+    fn low_and_custom_keep_budget_and_immediate_congestion_response() {
+        for quality in [Quality::Low, Quality::Custom(0.2), Quality::Custom(3.0)] {
+            let mut qos = office_qos(quality);
+            qos.adjust_ratio(true);
+            assert_eq!(qos.ratio, quality.ratio());
+            set_delay(&mut qos, 200);
+            qos.adjust_ratio(true);
+            assert!(qos.ratio < quality.ratio());
+        }
+    }
+
+    #[test]
+    fn disabled_abr_or_fixed_encoder_never_adds_motion_budget() {
+        let mut qos = office_qos(Quality::Balanced);
+        qos.abr_config = false;
+        qos.adjust_ratio(true);
+        assert_eq!(qos.ratio, BR_BALANCED);
+        qos.abr_config = true;
+        qos.set_support_changing_quality("display0", false);
+        qos.adjust_ratio(true);
+        assert_eq!(qos.ratio, BR_BALANCED);
+    }
+
+    #[test]
+    fn user_fps_cap_and_disconnect_reset_are_preserved() {
+        let mut qos = office_qos(Quality::Balanced);
+        qos.user_custom_fps(1, 12);
+        qos.user_network_delay(1, 20);
+        assert!(qos.fps() <= 12);
+        qos.congested_intervals = 10;
+        qos.on_connection_close(1);
+        assert_eq!(qos.congested_intervals, 0);
+        assert_eq!(qos.ratio, BR_BALANCED);
     }
 }

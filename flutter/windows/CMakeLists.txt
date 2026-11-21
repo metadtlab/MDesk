@@ -87,6 +87,9 @@ endif()
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
 
+add_subdirectory("privacy_mode")
+add_dependencies(${BINARY_NAME} WindowInjection)
+
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
@@ -106,6 +109,10 @@ endif()
 set(RUSTDESK_LIB_BUILD_TYPE $<IF:$<CONFIG:Debug>,debug,release>)
 message(STATUS "rustdesk lib build type: ${RUSTDESK_LIB_BUILD_TYPE}")
 set(RUSTDESK_LIB "../../target/${RUSTDESK_LIB_BUILD_TYPE}/librustdesk.dll")
+if("$ENV{MDESK_BUILD_VARIANT}" STREQUAL "B3" OR "$ENV{MDESK_BUNDLE_PYROWAVE}" STREQUAL "1")
+  install(FILES "../../target/release/libpyrowave-shared-1.dll" "../../target/release/PyroWave-LICENSES.txt"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+endif()
 install(FILES "${RUSTDESK_LIB}" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
 COMPONENT Runtime RENAME libmdesk.dll)
 # Reject a stale/wrong Rust DLL at the final Flutter bundle boundary.

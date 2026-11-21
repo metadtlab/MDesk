@@ -30,7 +30,7 @@ class UserPayload {
   String? verifier;
   UserStatus status;
   bool isAdmin = false;
-  String membershipLevel = 'free';
+  String membershipLevel = 'none';
   String userPkid = '';
 
   UserPayload.fromJson(Map<String, dynamic> json)
@@ -62,7 +62,7 @@ class UserPayload {
         membershipLevel = (json['user'] != null
                 ? json['user']['membership_level']
                 : json['membership_level']) ??
-            'free',
+            'none',
         userPkid = ((json['user'] != null
                     ? json['user']['user_pkid']
                     : json['user_pkid']) ??

@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/address_book.dart';
 import 'package:flutter_hbb/common/widgets/custom_remote.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/common/widgets/my_group.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
@@ -701,6 +702,8 @@ class _PeerTabPageState extends State<PeerTabPage>
     if (widget.showCustomRemoteOnly) {
       return [
         const PeerSearchBar().marginOnly(right: 2),
+        if (!bind.isDisableAccount())
+          _createAccountAction(context).marginOnly(right: 4),
         if (widget.onOpenSettings != null) _createSettings(context),
       ];
     }
@@ -732,6 +735,8 @@ class _PeerTabPageState extends State<PeerTabPage>
     if (widget.showCustomRemoteOnly) {
       return [
         const PeerSearchBar(),
+        if (!bind.isDisableAccount())
+          _createAccountAction(context).marginOnly(right: 4),
         if (widget.onOpenSettings != null) _createSettings(context),
       ];
     }
@@ -815,6 +820,36 @@ class _PeerTabPageState extends State<PeerTabPage>
       actions.addAll(dynamicActions);
     }
     return actions;
+  }
+
+  Widget _createAccountAction(BuildContext context) {
+    return Obx(() {
+      final username = gFFI.userModel.userName.value;
+      final isLoggedIn = username.isNotEmpty;
+      return RootOverlayControl(
+        size: const Size.square(28),
+        child: IconButton(
+          tooltip: isLoggedIn
+              ? '${translate('Logout')} ($username)'
+              : translate('Login'),
+          onPressed: () {
+            if (isLoggedIn) {
+              logOutConfirmDialog();
+            } else {
+              loginDialog();
+            }
+          },
+          padding: const EdgeInsets.all(4),
+          constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          visualDensity: VisualDensity.compact,
+          icon: Icon(
+            isLoggedIn ? Icons.logout : Icons.login,
+            size: 20,
+            color: Theme.of(context).colorScheme.onSurface,
+          ),
+        ),
+      );
+    });
   }
 
   Widget _createSettings(BuildContext context) {

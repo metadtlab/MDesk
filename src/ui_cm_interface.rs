@@ -257,6 +257,9 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
     }
 
     fn remove_connection(&self, id: i32, close: bool) {
+        let cleanup_started = std::time::Instant::now();
+        log::info!("[ClipboardFile] stage=cm.cleanup.begin pid={} conn={} close={}",
+            std::process::id(), id, close);
         if close {
             CLIENTS.write().unwrap().remove(&id);
         } else {
@@ -291,6 +294,8 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
         }
 
         self.ui_handler.remove_connection(id, close);
+        log::info!("[ClipboardFile] stage=cm.cleanup.end pid={} conn={} elapsed_ms={}",
+            std::process::id(), id, cleanup_started.elapsed().as_millis());
     }
 
     #[cfg(target_os = "windows")]
@@ -584,8 +589,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         Ok(Some(data)) => {
                             match data {
                                 Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, ip, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, direct_file_receive_supported, restart, recording, block_input, from_switch} => {
+                                    let login_started = Instant::now();
+                                    log::info!("[ClipboardFile] stage=cm.login.begin pid={} conn={} authorized={}",
+                                        std::process::id(), id, authorized);
                                     log::debug!("conn_id: {}", id);
                                     self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, ip, authorized, keyboard, clipboard, audio, file, direct_file_receive_supported, restart, recording, block_input, from_switch, self.tx.clone());
+                                    log::info!("[ClipboardFile] stage=cm.login.end pid={} conn={} elapsed_ms={}",
+                                        std::process::id(), id, login_started.elapsed().as_millis());
                                     self.conn_id = id;
                                     #[cfg(target_os = "windows")]
                                     {
@@ -595,6 +605,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     break;
                                 }
                                 Data::Close => {
+                                    log::info!("[ClipboardFile] stage=cm.close.received pid={} conn={}", std::process::id(), self.conn_id);
                                     log::info!("cm ipc connection closed from connection request");
                                     break;
                                 }
@@ -667,6 +678,12 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardFile(_clip) => {
+                                    let clip_summary = _clip.diagnostic_summary();
+                                    let clip_started = Instant::now();
+                                    if let Some(summary) = &clip_summary {
+                                        log::info!("[ClipboardFile] stage=cm.received pid={} conn={} {}",
+                                            std::process::id(), self.conn_id, summary);
+                                    }
                                     let is_stopping_allowed = _clip.is_beginning_message();
                                     let is_clipboard_enabled = ContextSend::is_enabled();
                                     let file_transfer_enabled = self.file_transfer_enabled;
@@ -676,6 +693,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
                                         stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled);
                                     if stop {
+                                        if let Some(summary) = &clip_summary {
+                                            log::info!("[ClipboardFile] stage=cm.rejected conn={} context_enabled={} permission={} {}",
+                                                self.conn_id, is_clipboard_enabled, file_transfer_enabled, summary);
+                                        }
                                         clipboard::file_stream::disconnect(self.conn_id);
                                         clipboard::file_stream::reject(self.conn_id, &_clip);
                                     } else {
@@ -688,6 +709,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                             context.server_clip_file(conn_id, _clip)
                                                 .map_err(|e| e.into())
                                         });
+                                    }
+                                    if let Some(summary) = &clip_summary {
+                                        log::info!("[ClipboardFile] stage=cm.processed conn={} elapsed_ms={} {}",
+                                            self.conn_id, clip_started.elapsed().as_millis(), summary);
                                     }
                                 }
                                 Data::ClipboardFileEnabled(_enabled) => {
@@ -721,7 +746,13 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardNonFile(_) => {
-                                    match crate::clipboard::check_clipboard_cm() {
+                                    let clipboard_read_started = Instant::now();
+                                    log::info!("[ClipboardFile] stage=cm.nonfile_read.begin pid={} conn={}",
+                                        std::process::id(), self.conn_id);
+                                    let clipboard_result = crate::clipboard::check_clipboard_cm();
+                                    log::info!("[ClipboardFile] stage=cm.nonfile_read.end pid={} conn={} ok={} elapsed_ms={}",
+                                        std::process::id(), self.conn_id, clipboard_result.is_ok(), clipboard_read_started.elapsed().as_millis());
+                                    match clipboard_result {
                                         Ok(multi_clipoards) => {
                                             // This process owns the interactive user session. Classify
                                             // the clipboard owner immediately after reading the final
@@ -866,16 +897,36 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main(flavor = "current_thread")]
 pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
+    // The CM uses a current-thread runtime. Report a stall after it recovers,
+    // without emitting normal periodic traffic or changing clipboard behavior.
+    tokio::spawn(async {
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut last_tick = Instant::now();
+        loop {
+            timer.tick().await;
+            let now = Instant::now();
+            let gap = now.duration_since(last_tick);
+            if gap >= Duration::from_secs(3) {
+                log::warn!("[ClipboardFile] stage=cm.runtime.delayed pid={} gap_ms={}",
+                    std::process::id(), gap.as_millis());
+            }
+            last_tick = now;
+        }
+    });
+    log::info!("[ClipboardFile] stage=cm.listener.start pid={}", std::process::id());
     #[cfg(target_os = "windows")]
     ContextSend::enable(crate::Connection::permission(OPTION_ENABLE_FILE_TRANSFER));
     #[cfg(target_os = "windows")]
     crate::platform::windows::unregister_explorer_send_to_controller_menu();
     match ipc::new_listener("_cm").await {
         Ok(mut incoming) => {
+            log::info!("[ClipboardFile] stage=cm.listener.ready pid={}", std::process::id());
             while let Some(result) = incoming.next().await {
                 match result {
                     Ok(stream) => {
                         log::debug!("Got new connection");
+                        log::info!("[ClipboardFile] stage=cm.listener.accepted pid={}", std::process::id());
                         tokio::spawn(IpcTaskRunner::<T>::ipc_task(
                             Connection::new(stream),
                             cm.clone(),
@@ -1318,12 +1369,22 @@ async fn read_dir(dir: &str, include_hidden: bool, tx: &UnboundedSender<Data>) {
             fs::get_path(dir)
         }
     };
-    if let Ok(Ok(fd)) = spawn_blocking(move || fs::read_dir(&path, include_hidden)).await {
-        let mut msg_out = Message::new();
-        let mut file_response = FileResponse::new();
-        file_response.set_dir(fd);
-        msg_out.set_file_response(file_response);
-        send_raw(msg_out, tx);
+    match spawn_blocking(move || fs::read_dir(&path, include_hidden)).await {
+        Ok(Ok(fd)) => {
+            let mut msg_out = Message::new();
+            let mut file_response = FileResponse::new();
+            file_response.set_dir(fd);
+            msg_out.set_file_response(file_response);
+            send_raw(msg_out, tx);
+        }
+        Ok(Err(err)) => {
+            log::warn!("Failed to read remote directory: {}", err);
+            send_raw(fs::new_error(0, err, -1), tx);
+        }
+        Err(err) => {
+            log::warn!("Remote directory worker failed: {}", err);
+            send_raw(fs::new_error(0, err, -1), tx);
+        }
     }
 }
 
@@ -1470,4 +1531,134 @@ pub fn quit_cm() {
     #[cfg(target_os = "windows")]
     refresh_explorer_send_to_controller_menu();
     crate::platform::quit_gui();
+}
+
+#[cfg(all(test, windows))]
+mod mini_ipc_tests {
+    use super::*;
+    use hbb_common::tokio::time::timeout;
+
+    #[derive(Clone)]
+    struct NoUi;
+
+    impl InvokeUiCM for NoUi {
+        fn add_connection(&self, _: &Client) {}
+        fn remove_connection(&self, _: i32, _: bool) {}
+        fn new_message(&self, _: i32, _: String) {}
+        fn change_theme(&self, _: String) {}
+        fn change_language(&self) {}
+        fn show_elevation(&self, _: bool) {}
+        fn update_voice_call_state(&self, _: &Client) {}
+        fn file_transfer_log(&self, _: &str, _: &str) {}
+    }
+
+    #[test]
+    fn same_process_cm_returns_directory_and_clipboard_responses() {
+        // Isolate global config, client/channel maps and the named pipe from
+        // both the other tests and any installed MDesk session.
+        const CHILD: &str = "MDESK_MINI_IPC_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ui_cm_interface::mini_ipc_tests::same_process_cm_returns_directory_and_clipboard_responses",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        *hbb_common::config::APP_NAME.write().unwrap() =
+            format!("mini-ipc-test-{}", uuid::Uuid::new_v4());
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut incoming = ipc::new_listener("_cm").await.unwrap();
+            let cm = tokio::spawn(async move {
+                let stream = incoming.next().await.unwrap().unwrap();
+                IpcTaskRunner::ipc_task(
+                    Connection::new(stream),
+                    ConnectionManager { ui_handler: NoUi },
+                )
+                .await;
+            });
+            let mut client = ipc::connect(1_000, "_cm").await.unwrap();
+            client
+                .send(&Data::Login {
+                    id: 1,
+                    is_file_transfer: true,
+                    is_view_camera: false,
+                    is_terminal: false,
+                    port_forward: String::new(),
+                    peer_id: "controller".into(),
+                    name: "controller".into(),
+                    ip: "127.0.0.1".into(),
+                    authorized: true,
+                    keyboard: false,
+                    clipboard: true,
+                    audio: false,
+                    file: true,
+                    file_transfer_enabled: true,
+                    direct_file_receive_supported: false,
+                    restart: false,
+                    recording: false,
+                    block_input: false,
+                    from_switch: false,
+                })
+                .await
+                .unwrap();
+            client
+                .send(&Data::FS(ipc::FS::ReadDir {
+                    dir: String::new(),
+                    include_hidden: true,
+                }))
+                .await
+                .unwrap();
+            let Some(Data::RawMessage(bytes)) = client.next_timeout(5_000).await.unwrap() else {
+                panic!("CM did not return a directory response");
+            };
+            let message = Message::parse_from_bytes(&bytes).unwrap();
+            let Some(message::Union::FileResponse(response)) = message.union else {
+                panic!("CM returned a non-file response");
+            };
+            let Some(file_response::Union::Dir(dir)) = response.union else {
+                panic!("CM did not return a directory listing: {response:?}");
+            };
+            assert!(!dir.path.is_empty());
+            client
+                .send(&Data::FS(ipc::FS::ReadDir {
+                    dir: std::env::temp_dir()
+                        .join(uuid::Uuid::new_v4().to_string())
+                        .to_string_lossy()
+                        .into_owned(),
+                    include_hidden: true,
+                }))
+                .await
+                .unwrap();
+            let Some(Data::RawMessage(bytes)) = client.next_timeout(5_000).await.unwrap() else {
+                panic!("CM did not report the directory error");
+            };
+            let message = Message::parse_from_bytes(&bytes).unwrap();
+            assert!(matches!(
+                message.union,
+                Some(message::Union::FileResponse(FileResponse {
+                    union: Some(file_response::Union::Error(_)),
+                    ..
+                }))
+            ));
+            // Read only: do not replace the user's clipboard during validation.
+            client.send(&Data::ClipboardNonFile(None)).await.unwrap();
+            assert!(matches!(
+                client.next_timeout(5_000).await.unwrap(),
+                Some(Data::ClipboardNonFile(Some(_)))
+            ));
+            client.send(&Data::Close).await.unwrap();
+            timeout(Duration::from_secs(5), cm).await.unwrap().unwrap();
+        });
+    }
 }

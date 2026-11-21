@@ -47,22 +47,26 @@ pub(super) fn validate_windows_ipc_server(
         Ok(()) => return Ok(()),
         Err(err) => err,
     };
-    // Mini deliberately hands off to the installed product, not another Mini.
-    if crate::common::is_mdeskmini_process()
-        && (postfix.is_empty() || postfix == crate::POSTFIX_SERVICE)
-    {
-        let (_, _, _, installed) = crate::platform::windows::get_install_info();
-        let installed = fs::canonicalize(installed)?;
-        if executable_paths_match(&peer_exe_canonical_path_by_pid(pid)?, &installed) {
-            return Ok(());
-        }
-    }
     bail!(
         "Untrusted IPC server on channel '{}': server_pid={}, identity_error={:#}",
         postfix,
         pid,
         identity_error
     )
+}
+
+#[cfg(windows)]
+pub(super) fn validate_installed_service_server(
+    stream: &ConnectionTmpl<parity_tokio_ipc::ConnectionClient>,
+) -> ResultType<()> {
+    let mut pid = 0;
+    unsafe { GetNamedPipeServerProcessId(HANDLE(stream.inner.get_ref().as_raw_handle()), &mut pid) }?;
+    let installed = crate::platform::windows::service_handover::installed_executable(&crate::get_app_name())?
+        .ok_or_else(|| anyhow::anyhow!("Installed service not found"))?;
+    if pid == 0 || !executable_paths_match(&peer_exe_canonical_path_by_pid(pid)?, &installed) {
+        bail!("Installed host IPC does not match the SCM executable");
+    }
+    Ok(())
 }
 
 #[cfg(windows)]

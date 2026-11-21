@@ -33,6 +33,54 @@ void clientClose(SessionID sessionId, FFI ffi) async {
   }
 }
 
+void showPrivacyModeSetupDialog(
+  OverlayDialogManager dialogManager, {
+  required bool isDriver,
+  required VoidCallback onRetry,
+}) {
+  dialogManager.show(
+    (setState, close, context) => CustomAlertDialog(
+      title: Text(translate('privacy_mode_setup_title')),
+      content: SizedBox(
+        width: 420,
+        child: Text(
+          translate(
+            isDriver
+                ? 'privacy_mode_driver_setup'
+                : 'privacy_mode_component_setup',
+          ),
+        ),
+      ),
+      actions: [
+        dialogButton('Close', onPressed: () => close(), isOutline: true),
+        dialogButton(
+          'privacy_mode_copy_installer',
+          onPressed: () async {
+            try {
+              await Clipboard.setData(
+                const ClipboardData(
+                  text: 'https://admin.787.kr/executables/MDesk-install.exe',
+                ),
+              );
+              showToast(translate('privacy_mode_installer_copied'));
+            } catch (_) {
+              showToast(translate('Failed'));
+            }
+          },
+          isOutline: true,
+        ),
+        dialogButton(
+          'Retry',
+          onPressed: () {
+            close();
+            onRetry();
+          },
+        ),
+      ],
+    ),
+  );
+}
+
 abstract class ValidationRule {
   String get name;
   bool validate(String value);

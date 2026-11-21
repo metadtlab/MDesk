@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "MDesk"
-version = "1.4.36"
+version = "1.8.2"
 dependencies = [
  "android-wakelock",
  "android_logger",
@@ -7023,6 +7023,7 @@ dependencies = [
  "android_logger",
  "bindgen 0.65.1",
  "block",
+ "cc",
  "cfg-if 1.0.4",
  "dbus",
  "gstreamer",
@@ -7031,6 +7032,7 @@ dependencies = [
  "hbb_common",
  "jni 0.21.1",
  "lazy_static",
+ "libloading 0.8.9",
  "log",
  "ndk-context",
  "nokhwa",

@@ -4,26 +4,46 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 final _isExtracting = false.obs;
+Future<bool>? _directDownloadUpdate;
 
 /// GitHub 릴리스 페이지 URL이 아닌, 설치 파일의 직접 URL(예: `.exe`)을 앱 내에서 받은 뒤 설치를 진행합니다.
 /// [openInBrowserOnErrorUrl]: 다운로드 실패 시 브라우저로 열 주소(미지정이면 [downloadUrl]).
-void handleDirectDownloadUpdate(String downloadUrl,
+/// Returns true once download hands off to the installation prompt. Errors or
+/// a dismissed download return false so the automatic checker can retry.
+Future<bool> handleDirectDownloadUpdate(String downloadUrl,
     {String? openInBrowserOnErrorUrl, bool allowCancel = true}) {
+  return _directDownloadUpdate ??= _handleDirectDownloadUpdate(
+    downloadUrl,
+    openInBrowserOnErrorUrl: openInBrowserOnErrorUrl,
+    allowCancel: allowCancel && !stateGlobal.forceUpdate.value,
+  ).whenComplete(() => _directDownloadUpdate = null);
+}
+
+Future<bool> _handleDirectDownloadUpdate(String downloadUrl,
+    {String? openInBrowserOnErrorUrl, required bool allowCancel}) async {
   _isExtracting.value = false;
+  var readyToInstall = false;
   final fallbackUrl = openInBrowserOnErrorUrl ?? downloadUrl;
   final SimpleWrapper downloadId = SimpleWrapper('');
   final SimpleWrapper<VoidCallback> onCanceled = SimpleWrapper(() {});
   gFFI.dialogManager.dismissAll();
-  gFFI.dialogManager.show((setState, close, context) {
+  await gFFI.dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
         title: Obx(() => Text(translate(_isExtracting.isTrue
             ? 'Preparing for installation ...'
             : 'Downloading {$appName}'))),
-        content: UpdateProgress(fallbackUrl, downloadUrl, downloadId, onCanceled)
+        content: UpdateProgress(
+                fallbackUrl, downloadUrl, downloadId, onCanceled,
+                allowCancel: allowCancel,
+                onReadyToInstall: () => readyToInstall = true,
+                onRetry: () => handleDirectDownloadUpdate(downloadUrl,
+                    openInBrowserOnErrorUrl: fallbackUrl,
+                    allowCancel: allowCancel))
             .marginSymmetric(horizontal: 8)
             .paddingOnly(top: 12),
         actions: [
@@ -45,6 +65,7 @@ void handleDirectDownloadUpdate(String downloadUrl,
             }, isOutline: true),
         ]);
   });
+  return readyToInstall;
 }
 
 void handleUpdate(String releasePageUrl) {
@@ -74,22 +95,23 @@ void handleUpdate(String releasePageUrl) {
                 .marginSymmetric(horizontal: 8)
                 .paddingOnly(top: 12),
         actions: [
-          if (_isExtracting.isFalse) dialogButton(translate('Cancel'), onPressed: () async {
-            onCanceled.value();
-            await bind.mainSetCommon(
-                key: 'cancel-downloader', value: downloadId.value);
-            // Wait for the downloader to be removed.
-            for (int i = 0; i < 10; i++) {
-              await Future.delayed(const Duration(milliseconds: 300));
-              final isCanceled = 'error:Downloader not found' ==
-                  await bind.mainGetCommon(
-                      key: 'download-data-${downloadId.value}');
-              if (isCanceled) {
-                break;
+          if (_isExtracting.isFalse)
+            dialogButton(translate('Cancel'), onPressed: () async {
+              onCanceled.value();
+              await bind.mainSetCommon(
+                  key: 'cancel-downloader', value: downloadId.value);
+              // Wait for the downloader to be removed.
+              for (int i = 0; i < 10; i++) {
+                await Future.delayed(const Duration(milliseconds: 300));
+                final isCanceled = 'error:Downloader not found' ==
+                    await bind.mainGetCommon(
+                        key: 'download-data-${downloadId.value}');
+                if (isCanceled) {
+                  break;
+                }
               }
-            }
-            close();
-          }, isOutline: true),
+              close();
+            }, isOutline: true),
         ]);
   });
 }
@@ -99,9 +121,12 @@ class UpdateProgress extends StatefulWidget {
   final String downloadUrl;
   final SimpleWrapper downloadId;
   final SimpleWrapper onCanceled;
+  final bool allowCancel;
+  final VoidCallback? onReadyToInstall;
+  final VoidCallback? onRetry;
   UpdateProgress(
       this.releasePageUrl, this.downloadUrl, this.downloadId, this.onCanceled,
-      {Key? key})
+      {Key? key, this.allowCancel = true, this.onReadyToInstall, this.onRetry})
       : super(key: key);
 
   @override
@@ -189,13 +214,17 @@ class UpdateProgressState extends State<UpdateProgress> {
 
     retry() {
       dialogManager.dismissAll();
-      handleUpdate(widget.releasePageUrl);
+      if (widget.onRetry != null) {
+        widget.onRetry!();
+      } else {
+        handleUpdate(widget.releasePageUrl);
+      }
     }
 
     final List<Widget> buttons = [
       dialogButton('Download', onPressed: jumplink),
       if (!isExtractDmg) dialogButton('Retry', onPressed: retry),
-      dialogButton('Close', onPressed: close),
+      if (widget.allowCancel) dialogButton('Close', onPressed: close),
     ];
     dialogManager.dismissAll();
     dialogManager.show(
@@ -265,6 +294,7 @@ class UpdateProgressState extends State<UpdateProgress> {
   }
 
   void updateMsgBox() {
+    widget.onReadyToInstall?.call();
     msgBox(
       gFFI.sessionId,
       'custom-nocancel',

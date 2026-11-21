@@ -46,7 +46,7 @@ use scrap::vram::{VRamEncoder, VRamEncoderConfig};
 use scrap::Capturer;
 use scrap::{
     aom::AomEncoderConfig,
-    codec::{Encoder, EncoderCfg},
+    codec::{Encoder, EncoderCfg, EncoderSelection},
     record::{Recorder, RecorderContext},
     vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
     CodecFormat, Display, EncodeInput, TraitCapturer, TraitPixelBuffer,
@@ -590,7 +590,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let client_record = video_qos.record();
     drop(video_qos);
-    let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
+    let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = setup_encoder(
         &c,
         sp.name(),
         quality,
@@ -599,29 +599,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         last_portable_service_running,
         vs.source,
         display_idx,
-    ) {
-        Ok(result) => result,
-        Err(err) => {
-            log::error!("Failed to create encoder: {err:?}, fallback to VP9");
-            Encoder::set_fallback(&EncoderCfg::VPX(VpxEncoderConfig {
-                width: c.width as _,
-                height: c.height as _,
-                quality,
-                codec: VpxVideoCodecId::VP9,
-                keyframe_interval: None,
-            }));
-            setup_encoder(
-                &c,
-                sp.name(),
-                quality,
-                client_record,
-                record_incoming,
-                last_portable_service_running,
-                vs.source,
-                display_idx,
-            )?
-        }
-    };
+    )?;
+    #[cfg(windows)]
+    let region_mode = matches!(encoder_cfg, EncoderCfg::DesktopRegions);
+    #[cfg(windows)]
+    c.set_desktop_regions(region_mode);
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
@@ -668,6 +650,18 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     while sp.ok() {
         #[cfg(windows)]
+        if region_mode && !c.supports_desktop_regions() {
+            // A DXGI failure can switch the live capturer to GDI. Remember it
+            // across the service restart so we can actually reach that fallback.
+            Encoder::disable_desktop_regions();
+        }
+        #[cfg(windows)]
+        if region_mode != wants_desktop_regions(
+            &c, vs.source, last_portable_service_running, client_record || record_incoming,
+        ) {
+            bail!("SWITCH");
+        }
+        #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
         check_qos(
             &mut encoder,
@@ -685,11 +679,11 @@ fn run(vs: VideoService) -> ResultType<()> {
             log::info!("switch to refresh");
             bail!("SWITCH");
         }
-        if codec_format != Encoder::negotiated_codec() {
+        if codec_format != Encoder::selection() {
             log::info!(
                 "switch due to codec changed, {:?} -> {:?}",
                 codec_format,
-                Encoder::negotiated_codec()
+                Encoder::selection()
             );
             bail!("SWITCH");
         }
@@ -793,7 +787,11 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let frame = {
                         let _probe = crate::performance_trace::start(crate::performance_trace::Stage::Convert, display_idx);
-                        frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?
+                        match &frame {
+                            #[cfg(windows)]
+                            scrap::Frame::PixelBuffer(p) if region_mode => EncodeInput::Desktop(p),
+                            _ => frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?,
+                        }
                     };
                     let send_conn_ids = handle_one_frame(
                         display_idx,
@@ -941,6 +939,8 @@ impl Raii {
 impl Drop for Raii {
     fn drop(&mut self) {
         log::info!("stop video service: {}", self.name);
+        #[cfg(all(windows, feature = "vram"))]
+        scrap::pyrowave::set_recording(&self.name, false);
         #[cfg(feature = "vram")]
         if self.try_vram {
             VRamEncoder::set_not_use(self.name.clone(), false);
@@ -950,6 +950,19 @@ impl Drop for Raii {
         VIDEO_QOS.lock().unwrap().remove_display(&self.name);
         DISPLAY_CONN_IDS.lock().unwrap().remove(&self.display_idx);
     }
+}
+
+#[cfg(windows)]
+fn wants_desktop_regions(
+    c: &CapturerInfo, source: VideoSource, portable: bool, recording: bool,
+) -> bool {
+    Encoder::desktop_regions_requested()
+        && source.is_monitor()
+        && !recording
+        && !portable
+        && c.privacy_mode_id == INVALID_PRIVACY_MODE_CONN_ID
+        && c.supports_desktop_regions()
+        && scrap::desktop_regions::supported_size(c.width, c.height)
 }
 
 fn setup_encoder(
@@ -964,61 +977,86 @@ fn setup_encoder(
 ) -> ResultType<(
     Encoder,
     EncoderCfg,
-    CodecFormat,
+    EncoderSelection,
     bool,
     Arc<Mutex<Option<Recorder>>>,
 )> {
-    let encoder_cfg = get_encoder_config(
-        &c,
-        name.to_string(),
-        quality,
-        client_record || record_incoming,
-        last_portable_service_running,
-        source,
-    );
-    Encoder::set_fallback(&encoder_cfg);
-    let codec_format = Encoder::negotiated_codec();
-    let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
-    let use_i444 = Encoder::use_i444(&encoder_cfg);
+    let record = client_record || record_incoming;
+    #[cfg(all(windows, feature = "vram"))]
+    {
+        scrap::pyrowave::set_recording(&name, record);
+        if last_portable_service_running || c.is_gdi() || source == VideoSource::Camera {
+            VRamEncoder::set_not_use(name.clone(), true);
+        }
+    }
+    #[cfg(feature = "vram")]
+    Encoder::update(scrap::codec::EncodingUpdate::Check);
+    let selection = Encoder::selection();
+    let keyframe_interval = record.then_some(240);
+    let normal_config = || get_encoder_config(c, quality, keyframe_interval, selection);
+    #[cfg(windows)]
+    let mut cfg = if wants_desktop_regions(c, source, last_portable_service_running, record) {
+        EncoderCfg::DesktopRegions
+    } else {
+        normal_config()
+    };
+    #[cfg(not(windows))]
+    let mut cfg = normal_config();
+    let mut use_i444 = Encoder::use_i444(&cfg);
     let mut diagnostic = crate::connection_diagnostics::Span::new("host", &display_idx.to_string(), "encoder.initialize");
-    let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
-    crate::performance_trace::runtime_path(display_idx, &encoder_cfg, record_incoming, use_i444);
-    crate::connection_diagnostics::event("host", &display_idx.to_string(), "encoder.ready", &[("codec", &format!("{:?}", codec_format))]);
+    let encoder = match Encoder::new(cfg.clone(), use_i444) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            if matches!(&cfg, EncoderCfg::VPX(v) if v.codec == VpxVideoCodecId::VP9) {
+                return Err(error);
+            }
+            log::warn!("Failed to open {selection:?}: {error:#}. Starting VP9.");
+            cfg = vp9_config(c, quality, keyframe_interval);
+            use_i444 = Encoder::use_i444(&cfg);
+            Encoder::new(cfg.clone(), use_i444)?
+        }
+    };
+    let active = Encoder::set_fallback(selection, &cfg);
+    let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
+    crate::performance_trace::runtime_path(display_idx, &cfg, record_incoming, use_i444);
+    crate::connection_diagnostics::event("host", &display_idx.to_string(), "encoder.ready", &[("codec", &format!("{active:?}"))]);
     diagnostic.success();
-    Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
+    Ok((encoder, cfg, active, use_i444, recorder))
+}
+
+fn vp9_config(c: &CapturerInfo, quality: f32, keyframe_interval: Option<usize>) -> EncoderCfg {
+    EncoderCfg::VPX(VpxEncoderConfig {
+        width: c.width as _, height: c.height as _, quality,
+        codec: VpxVideoCodecId::VP9, keyframe_interval,
+    })
 }
 
 fn get_encoder_config(
     c: &CapturerInfo,
-    _name: String,
     quality: f32,
-    record: bool,
-    _portable_service: bool,
-    _source: VideoSource,
+    keyframe_interval: Option<usize>,
+    selection: EncoderSelection,
 ) -> EncoderCfg {
-    #[cfg(all(windows, feature = "vram"))]
-    if _portable_service || c.is_gdi() || _source == VideoSource::Camera {
-        log::info!("gdi:{}, portable:{}", c.is_gdi(), _portable_service);
-        VRamEncoder::set_not_use(_name, true);
-    }
+    let negotiated_codec = selection.format();
     #[cfg(feature = "vram")]
-    Encoder::update(scrap::codec::EncodingUpdate::Check);
-    // https://www.wowza.com/community/t/the-correct-keyframe-interval-in-obs-studio/95162
-    let keyframe_interval = if record { Some(240) } else { None };
-    let negotiated_codec = Encoder::negotiated_codec();
+    if selection == EncoderSelection::GpuAv1 || matches!(negotiated_codec, CodecFormat::H264 | CodecFormat::H265) {
+        if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            return EncoderCfg::VRAM(VRamEncoderConfig {
+                device: c.device(),
+                width: c.width,
+                height: c.height,
+                quality,
+                feature,
+                keyframe_interval,
+            });
+        }
+    }
     match negotiated_codec {
+        #[cfg(all(windows, feature = "vram"))]
+        CodecFormat::PyroWave if keyframe_interval.is_none() => EncoderCfg::PyroWave {
+            width: c.width, height: c.height, quality,
+        },
         CodecFormat::H264 | CodecFormat::H265 => {
-            #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
-                return EncoderCfg::VRAM(VRamEncoderConfig {
-                    device: c.device(),
-                    width: c.width,
-                    height: c.height,
-                    quality,
-                    feature,
-                    keyframe_interval,
-                });
-            }
             #[cfg(feature = "hwcodec")]
             if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
                 return EncoderCfg::HWRAM(HwRamEncoderConfig {
@@ -1030,13 +1068,7 @@ fn get_encoder_config(
                     keyframe_interval,
                 });
             }
-            EncoderCfg::VPX(VpxEncoderConfig {
-                width: c.width as _,
-                height: c.height as _,
-                quality,
-                codec: VpxVideoCodecId::VP9,
-                keyframe_interval,
-            })
+            vp9_config(c, quality, keyframe_interval)
         }
         format @ (CodecFormat::VP8 | CodecFormat::VP9) => EncoderCfg::VPX(VpxEncoderConfig {
             width: c.width as _,
@@ -1049,19 +1081,13 @@ fn get_encoder_config(
             },
             keyframe_interval,
         }),
-        CodecFormat::AV1 => EncoderCfg::AOM(AomEncoderConfig {
+        CodecFormat::AV1 if selection != EncoderSelection::GpuAv1 => EncoderCfg::AOM(AomEncoderConfig {
             width: c.width as _,
             height: c.height as _,
             quality,
             keyframe_interval,
         }),
-        _ => EncoderCfg::VPX(VpxEncoderConfig {
-            width: c.width as _,
-            height: c.height as _,
-            quality,
-            codec: VpxVideoCodecId::VP9,
-            keyframe_interval,
-        }),
+        _ => vp9_config(c, quality, keyframe_interval),
     }
 }
 
@@ -1199,6 +1225,7 @@ fn handle_one_frame(
         encoder.encode_to_message(frame, ms)
     };
     match encoded {
+        Ok(vf) if vf.union.is_none() => return Ok(send_conn_ids),
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             vf.display = display as _;

@@ -4,6 +4,24 @@
 shared MDesk engine. Mini's startup and UI live here; capture and codec code are
 shared with the main application.
 
+## File clipboard stability
+
+Mini embeds the local `MDesk` engine through `librustdesk` (`path = ".."`).
+Rebuilding Mini includes the shared OLE STA request queue, provider-origin
+filter, clipboard-generation checks, connection cancellation and asynchronous
+clipboard cleanup. Its host starts the same connection manager with `cm_init`;
+internal `--cm` processes also use the shared engine.
+
+Mini's certificate reader skips file clipboard formats before reading text and
+checks again after opening the clipboard. Certificate cleanup preserves a file
+selection copied since the certificate was read. These checks reuse the engine's
+format probe and do not fetch file contents.
+
+Existing Mini executables require a rebuild. Mini now hosts its own session
+while temporarily stopping an installed MDesk service. Verify
+local folder copying, bidirectional file paste, and disconnect/reconnect with
+updated executables on both PCs.
+
 ## Build (Windows 10/11 x64)
 
 ```powershell
@@ -84,7 +102,7 @@ Start-Process -FilePath .\target\release\mdeskmini.exe -ArgumentList 'capabiliti
 .\verify_build_capabilities.ps1 -Path .\target\release\mdeskmini.exe -Variant B3 -OutputJson .\target\release\verified.json
 ```
 
-The `capabilities` command returns before host initialization, configuration, certificate access, logging, installed-host handoff or cleanup. It reports the linked engine's compiled features; GPU devices and remote sessions are not probed. Its output parent folder must exist, and an existing report file is rejected.
+The `capabilities` command returns before host initialization, configuration, certificate access, logging, service handover or cleanup. It reports the linked engine's compiled features; GPU devices and remote sessions are not probed. Its output parent folder must exist, and an existing report file is rejected.
 
 For actual performance validation, connect from another PC, keep resolution/quality/network conditions the same, and compare B1/B3 scrolling and window movement alongside the session codec/FPS and the host's CPU and GPU Video Encode usage. A hardware codec name alone does not prove the VRAM path is active. Two-PC GPU/session and speed testing is still required.
 
@@ -118,9 +136,18 @@ cargo run -- version
 
 ## Notes
 
+### Priority over an installed MDesk service (Windows)
+
+- Mini reads the installed host's ID and key through authenticated IPC, preserving the same connection ID. Service discovery uses SCM and works from x86 Mini with an x64 installation. A stopped service uses the existing local identity file; an unreadable/incomplete identity produces an error instead of silently generating another ID.
+- After certificate verification, a separate hidden copy of Mini stops only that installed service and waits for the previous host endpoint to disappear. Only then does Mini start hosting and report `service_ready`. A busy/unreleased endpoint fails visibly and restores the service.
+- The recovery process holds the exact Mini process handle and restores a previously running service after normal exit, forced termination or startup failure. A service that was already stopped stays stopped. Service installation, start type and recovery options are unchanged. Recovery failure is shown to the local user.
+- Mini uses `%APPDATA%\\MDeskMini\\config`, its own IPC/shared-memory namespace and its own Explorer verb. The installed MDesk's account, passwords, approval policy and saved settings are preserved. Only host identity and server connection options are copied. Mini's helpers use the same isolated namespace; they do not clear the primary Mini host's password.
+- Only one Mini handover can run at a time. Updated installed clients also defer host startup while the handover lease exists. Avoid manually restarting an older installed service during a Mini session. The existing service's remote connections end when it is stopped.
+- Tests: `tests/service_priority` compiles the production guardian without the desktop engine; `test_service_priority.ps1` checks process lifetime/cancellation with no service mutations. Elevated `test_service_priority_scm.ps1` creates randomly named, demand-start fixture services and deletes them afterward; it never controls the installed MDesk service. Separate x86 guard and x64 service harnesses exercise cross-architecture handover.
+
 - Default `auto` mode accepts pending connections without a popup after certificate verification. This restores Mini's original unattended acceptance while it is running; certificate bootstrap does not authenticate each incoming peer.
 - Explicit `click` and `both` modes retain the Windows approval popup. `password` mode never auto-approves failed or missing passwords.
-- Automatic acceptance is handled by Mini's portable connection monitor only. Installed-MDesk handoff retains the existing host approval flow.
+- Automatic acceptance is handled by Mini's portable connection monitor, including when an installed service is temporarily stopped.
 - `--headless` disables the monitor, including both its automatic acceptance and popup handling.
 - Launching without arguments uses clipboard text such as `certno: 12345` first, skipping the input dialog for codes copied from the website. It prompts only when no clipboard certificate is found. The selected code continues through the cert verify API (`/api/certno/verify`).
 - Explicit `serve` keeps using the clipboard certificate without an input dialog.
@@ -131,7 +158,7 @@ cargo run -- version
 
 - After an authorized remote session, the existing automatic exit countdown remains unchanged: all active and pending connections must be absent for 20 monitor ticks (roughly 6 seconds). A new active or pending connection resets the countdown.
 - Only the running Mini executable directly in the current user's actual Windows Downloads known folder is eligible. Downloads subfolders and executables in Desktop, installed locations, or other folders are preserved. A moved/redirected Downloads known folder is supported.
-- On this automatic exit only, a hidden system PowerShell helper waits for Mini to exit, then removes that exact executable. No download/Explorer/console window opens. Manual close, failed startup, never-authorized sessions, installed-MDesk handoff, and headless operation do not schedule cleanup.
+- On this automatic exit only, a hidden system PowerShell helper waits for Mini to exit, then removes that exact executable. No download/Explorer/console window opens. Manual close, failed startup, never-authorized sessions, and headless operation do not schedule cleanup. Service recovery is independent of executable cleanup.
 - File and Downloads directory identities are captured before monitoring. The helper rechecks identities and deletes through the verified file handle, so a replacement file at the same name is preserved. It retries ordinary file locks for up to 10 seconds; policy restrictions, permissions, or persistent locks simply leave the executable. It never kills another process or schedules deletion at reboot.
 - Only the executable is removed (not moved to the Recycle Bin); other Downloads files and folders are untouched. Download Mini again for a later session.
 - Regression test: `powershell -NoProfile -File MDeskMini/test_self_cleanup.ps1` (disposable dummy files only).

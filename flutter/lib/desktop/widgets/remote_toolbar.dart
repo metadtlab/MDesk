@@ -1161,6 +1161,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
               value: privacyModeList[0].value,
               onChanged: privacyModeList[0].onChanged,
               child: privacyModeList[0].child,
+              tooltip: privacyModeList[0].tooltip,
               ffi: ffi));
         } else if (privacyModeList.length > 1) {
           menuChildren.addAll([
@@ -1173,6 +1174,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                         value: e.value,
                         onChanged: e.onChanged,
                         child: e.child,
+                        tooltip: e.tooltip,
                         ffi: ffi))
                     .toList()),
           ]);
@@ -2764,17 +2766,19 @@ class CkbMenuButton extends StatelessWidget {
   final ValueChanged<bool?>? onChanged;
   final Widget? child;
   final FFI? ffi;
+  final String? tooltip;
   const CkbMenuButton(
       {Key? key,
       required this.value,
       required this.onChanged,
       required this.child,
+      this.tooltip,
       this.ffi})
       : super(key: key);
 
   @override
   Widget build(BuildContext context) {
-    return CheckboxMenuButton(
+    final button = CheckboxMenuButton(
       key: key,
       value: value,
       child: child,
@@ -2787,6 +2791,14 @@ class CkbMenuButton extends StatelessWidget {
             }
           : null,
     );
+    return tooltip == null
+        ? button
+        : Tooltip(
+            message: tooltip!,
+            waitDuration: const Duration(milliseconds: 400),
+            preferBelow: false,
+            child: button,
+          );
   }
 }
 

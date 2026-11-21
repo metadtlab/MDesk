@@ -41,6 +41,14 @@ impl<T> Drop for ComPtr<T> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum RegionCapture {
+    Off,
+    AwaitingFirstFrame,
+    GdiBaseline(std::time::Instant),
+    Streaming,
+}
+
 pub struct Capturer {
     device: ComPtr<ID3D11Device>,
     display: Display,
@@ -56,6 +64,7 @@ pub struct Capturer {
     gdi_buffer: Vec<u8>,
     saved_raw_data: Vec<u8>, // for faster compare and copy
     output_texture: bool,
+    region_capture: RegionCapture,
     adapter_desc1: DXGI_ADAPTER_DESC1,
     rotate: Rotate,
 }
@@ -172,6 +181,7 @@ impl Capturer {
             gdi_buffer: Vec::new(),
             saved_raw_data: Vec::new(),
             output_texture: false,
+            region_capture: RegionCapture::Off,
             adapter_desc1,
             rotate,
         })
@@ -329,7 +339,93 @@ impl Capturer {
         self.output_texture = texture;
     }
 
-    unsafe fn load_frame(&mut self, timeout: UINT) -> io::Result<(*const u8, i32)> {
+    pub(crate) fn supports_desktop_regions(&self) -> bool {
+        !self.is_gdi()
+            && !self.duplication.is_null()
+            && matches!(
+                self.display.rotation(),
+                DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+            )
+    }
+
+    pub(crate) fn set_desktop_regions(&mut self, enabled: bool) {
+        self.region_capture = if enabled {
+            RegionCapture::AwaitingFirstFrame
+        } else {
+            RegionCapture::Off
+        };
+    }
+
+    // DXGI metadata is valid only while this duplication frame is acquired.
+    // If it is unavailable, compare the captured pixels against the last frame.
+    unsafe fn damage(&self, bytes: UINT) -> Option<crate::desktop_regions::Damage> {
+        use crate::desktop_regions::{Damage, MAX_RECTS};
+        use hbb_common::message_proto::{DesktopMove, DesktopRect};
+        if self.region_capture != RegionCapture::Streaming
+            || bytes == 0
+            || bytes as usize > MAX_RECTS * mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()
+        {
+            return None;
+        }
+        let rect = |r: RECT| -> Option<DesktopRect> {
+            if r.left < 0 || r.top < 0 || r.right <= r.left || r.bottom <= r.top {
+                return None;
+            }
+            Some(DesktopRect {
+                x: r.left as _,
+                y: r.top as _,
+                w: (r.right - r.left) as _,
+                h: (r.bottom - r.top) as _,
+                ..Default::default()
+            })
+        };
+        let mut used = 0;
+        let mut moves = vec![
+            mem::zeroed::<DXGI_OUTDUPL_MOVE_RECT>();
+            (bytes as usize).div_ceil(mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+        ];
+        wrap_hresult((*self.duplication.0).GetFrameMoveRects(bytes, moves.as_mut_ptr(), &mut used))
+            .ok()?;
+        if used > bytes || used as usize % mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>() != 0 {
+            return None;
+        }
+        moves.truncate(used as usize / mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>());
+        let moves = moves
+            .into_iter()
+            .map(|m| {
+                if m.SourcePoint.x < 0 || m.SourcePoint.y < 0 {
+                    return None;
+                }
+                Some(DesktopMove {
+                    destination: Some(rect(m.DestinationRect)?).into(),
+                    source_x: m.SourcePoint.x as _,
+                    source_y: m.SourcePoint.y as _,
+                    ..Default::default()
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let mut dirty =
+            vec![mem::zeroed::<RECT>(); (bytes as usize).div_ceil(mem::size_of::<RECT>())];
+        wrap_hresult((*self.duplication.0).GetFrameDirtyRects(
+            bytes,
+            dirty.as_mut_ptr(),
+            &mut used,
+        ))
+        .ok()?;
+        if used > bytes || used as usize % mem::size_of::<RECT>() != 0 {
+            return None;
+        }
+        dirty.truncate(used as usize / mem::size_of::<RECT>());
+        Some(Damage {
+            moves,
+            dirty: dirty.into_iter().map(rect).collect::<Option<Vec<_>>>()?,
+        })
+    }
+
+    unsafe fn load_frame(
+        &mut self,
+        timeout: UINT,
+    ) -> io::Result<(*const u8, i32, Option<crate::desktop_regions::Damage>)> {
         let mut frame = ptr::null_mut();
         #[allow(invalid_value)]
         let mut info = mem::MaybeUninit::uninit().assume_init();
@@ -349,7 +445,11 @@ impl Capturer {
             self.surface = ComPtr(self.ohgodwhat(frame.0)?);
             wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
         }
-        Ok((rect.pBits, rect.Pitch))
+        Ok((
+            rect.pBits,
+            rect.Pitch,
+            self.damage(info.TotalMetadataBufferSize),
+        ))
     }
 
     // copy from GPU memory to system memory
@@ -396,19 +496,22 @@ impl Capturer {
         } else {
             let width = self.width;
             let height = self.height;
-            Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
-                self.get_pixelbuffer(timeout)?,
-                width,
-                height,
-            )))
+            let (pixels, damage) = self.get_pixelbuffer(timeout)?;
+            let mut buffer = PixelBuffer::with_BGRA(pixels, width, height);
+            buffer.damage = damage;
+            Ok(Frame::PixelBuffer(buffer))
         }
     }
 
-    fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {
+    fn get_pixelbuffer<'a>(
+        &'a mut self,
+        timeout: UINT,
+    ) -> io::Result<(&'a [u8], Option<crate::desktop_regions::Damage>)> {
         unsafe {
             // Release last frame.
             // No error checking needed because we don't care.
             // None of the errors crash anyway.
+            let mut damage = None;
             let result = {
                 if let Some(gdi_capturer) = &self.gdi_capturer {
                     match gdi_capturer.frame(&mut self.gdi_buffer) {
@@ -425,7 +528,61 @@ impl Capturer {
                     }
                 } else {
                     self.unmap();
-                    let r = self.load_frame(timeout)?;
+                    let r = match self.load_frame(timeout) {
+                        Ok(frame) => {
+                            if self.region_capture != RegionCapture::Off {
+                                // The first DXGI image must be compared in full, especially if
+                                // the previous image came from GDI on an idle desktop.
+                                self.region_capture = RegionCapture::Streaming;
+                            }
+                            frame
+                        }
+                        Err(err)
+                            if self.region_capture == RegionCapture::AwaitingFirstFrame
+                                && matches!(
+                                    err.kind(),
+                                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                                ) =>
+                        {
+                            if let Some(seed) = self.display.create_gdi() {
+                                if seed.frame(&mut self.gdi_buffer).is_ok() {
+                                    self.region_capture =
+                                        RegionCapture::GdiBaseline(std::time::Instant::now());
+                                    return Ok((&self.gdi_buffer, None));
+                                }
+                            }
+                            return Err(err);
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            if let RegionCapture::GdiBaseline(last_check) = self.region_capture {
+                                // A static desktop is normal. If GDI sees it changing while
+                                // duplication still produces nothing, use the regular GDI path.
+                                if last_check.elapsed() >= std::time::Duration::from_secs(1) {
+                                    self.region_capture =
+                                        RegionCapture::GdiBaseline(std::time::Instant::now());
+                                    if let Some(probe) = self.display.create_gdi() {
+                                        if probe.frame(&mut self.saved_raw_data).is_ok()
+                                            && self.saved_raw_data != self.gdi_buffer
+                                        {
+                                            self.gdi_capturer = Some(probe);
+                                            mem::swap(
+                                                &mut self.gdi_buffer,
+                                                &mut self.saved_raw_data,
+                                            );
+                                            return Ok((&self.gdi_buffer, None));
+                                        }
+                                    }
+                                }
+                            }
+                            return Err(err);
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let rotate = match self.display.rotation() {
                         DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED => kRotate0,
                         DXGI_MODE_ROTATION_ROTATE90 => kRotate90,
@@ -439,6 +596,7 @@ impl Capturer {
                         }
                     };
                     if rotate == kRotate0 {
+                        damage = r.2;
                         slice::from_raw_parts(r.0, r.1 as usize * self.height)
                     } else {
                         self.rotated.resize(self.width * self.height * 4, 0);
@@ -463,7 +621,7 @@ impl Capturer {
                     }
                 }
             };
-            Ok(result)
+            Ok((result, damage))
         }
     }
 

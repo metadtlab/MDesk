@@ -239,6 +239,8 @@ impl<T: InvokeUiSession> Remote<T> {
         .await
         {
             Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                self.handler.lc.write().unwrap().authenticated_peer_key =
+                    if peer.is_secured() { pk.clone() } else { None };
                 self.handler
                     .connection_round_state
                     .lock()
@@ -1515,7 +1517,8 @@ impl<T: InvokeUiSession> Remote<T> {
         use video_frame::Union::*;
         match &vf.union {
             Some(vf) => match vf {
-                Vp8s(f) | Vp9s(f) | Av1s(f) | H264s(f) | H265s(f) => f.frames.iter().any(|e| e.key),
+                DesktopRegions(f) => f.snapshot,
+                Vp8s(f) | Vp9s(f) | Av1s(f) | Pyrowaves(f) | H264s(f) | H265s(f) => f.frames.iter().any(|e| e.key),
                 _ => false,
             },
             None => false,
@@ -1706,6 +1709,12 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    if matches!(&vf.union, Some(video_frame::Union::DesktopRegions(_)))
+                        && !self.handler.lc.read().unwrap().desktop_regions_requested()
+                    {
+                        // A region update may already be in transit when the user switches it off.
+                        return true;
+                    }
                     if !self.diagnostic_first_received {
                         self.diagnostic_first_received = true;
                         crate::connection_diagnostics::event("controller", &self.handler.lc.read().unwrap().session_id.to_string(), "video.first_received", &[]);

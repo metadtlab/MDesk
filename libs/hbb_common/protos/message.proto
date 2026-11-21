@@ -31,8 +31,36 @@ message VideoFrame {
     EncodedVideoFrames h265s = 11;
     EncodedVideoFrames vp8s = 12;
     EncodedVideoFrames av1s = 13;
+    EncodedVideoFrames pyrowaves = 15;
+    DesktopRegionFrame desktop_regions = 16;
   }
   int32 display = 14;
+}
+
+message DesktopRect {
+  uint32 x = 1;
+  uint32 y = 2;
+  uint32 w = 3;
+  uint32 h = 4;
+}
+
+message DesktopMove {
+  DesktopRect destination = 1;
+  uint32 source_x = 2;
+  uint32 source_y = 3;
+}
+
+// Moves read from the preceding frame. Patches contain tightly packed BGRA
+// rows in rectangle order, compressed together as a single Zstandard frame.
+message DesktopRegionFrame {
+  uint64 stream_id = 1;
+  uint64 sequence = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  bool snapshot = 5;
+  repeated DesktopMove moves = 6;
+  repeated DesktopRect patches = 7;
+  bytes pixels = 8;
 }
 
 message IdPk {
@@ -102,6 +130,8 @@ message LoginRequest {
   // Explicit controller capability for receiving a controlled-host initiated
   // transfer directly into its local Downloads folder.
   bool supports_direct_file_receive = 19;
+  // Optional signed-host, sealed password proof; old password bytes stay valid.
+  bytes credential_proof = 20;
 }
 
 message Terminal {
@@ -134,6 +164,7 @@ message SupportedEncoding {
   bool vp8 = 3;
   bool av1 = 4;
   CodecAbility i444 = 5;
+  bool pyrowave = 6;
 }
 
 message PeerInfo {
@@ -356,6 +387,8 @@ message Hash {
   // controller should submit an empty login request and wait for the
   // controlled host's explicit approval instead of prompting for a password.
   string approve_mode = 3;
+  bytes credential_public_key = 4;
+  bytes credential_signature = 5;
 }
 
 enum ClipboardFormat {
@@ -742,6 +775,7 @@ message SupportedDecoding {
     H265 = 3;
     VP8 = 4;
     AV1 = 5;
+    PyroWave = 6;
   }
 
   int32 ability_vp9 = 1;
@@ -752,6 +786,8 @@ message SupportedDecoding {
   int32 ability_av1 = 6;
   CodecAbility i444 = 7;
   Chroma prefer_chroma = 8;
+  int32 ability_pyrowave = 9;
+  bool request_desktop_regions = 10;
 }
 
 message OptionMessage {

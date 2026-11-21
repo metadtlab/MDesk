@@ -22,3 +22,16 @@ bool isMDeskAutomaticUpdateDue(
 }) {
   return !(now ?? DateTime.now()).isBefore(updateAt);
 }
+
+/// A newer release must not extend a deadline for an update still not installed.
+/// The caller supplies a pending deadline only while the saved target version
+/// is newer than the installed version.
+DateTime resolveMDeskAutomaticUpdateAt(
+  DateTime releasedAt, {
+  DateTime? pendingDeadline,
+}) {
+  final deadline = calculateMDeskAutomaticUpdateAt(releasedAt);
+  return pendingDeadline != null && pendingDeadline.isBefore(deadline)
+      ? pendingDeadline
+      : deadline;
+}

@@ -158,6 +158,30 @@ lazy_static::lazy_static! {
 }
 
 impl ClipboardFile {
+    /// Correlate lifecycle messages without logging file paths or payloads.
+    /// Data blocks and flow-control credits are deliberately omitted.
+    pub fn diagnostic_summary(&self) -> Option<String> {
+        Some(match self {
+            Self::FileStream(f) if !matches!(f.kind, file_stream::BLOCK | file_stream::CREDIT) =>
+                format!("kind=stream:{} generation={} request={} index={} offset={} size={} bytes={}",
+                    f.kind, f.generation, f.request_id, f.index, f.offset, f.size, f.data.len()),
+            Self::MonitorReady => "kind=ready".into(),
+            Self::FormatList { format_list } => format!("kind=formats count={} generation={}",
+                format_list.len(), file_stream::generation(format_list)),
+            Self::FormatListResponse { msg_flags } => format!("kind=formats_response flags={msg_flags}"),
+            Self::FormatDataRequest { requested_format_id } => format!("kind=descriptors_request format={requested_format_id}"),
+            Self::FormatDataResponse { msg_flags, format_data } => format!("kind=descriptors_response flags={msg_flags} bytes={}", format_data.len()),
+            Self::FileContentsRequest { stream_id, list_index, dw_flags, n_position_low: 0, n_position_high: 0, cb_requested, .. } =>
+                format!("kind=contents_request stream={stream_id} index={list_index} flags={dw_flags} bytes={cb_requested}"),
+            Self::FileContentsResponse { msg_flags, stream_id, requested_data } if *msg_flags != 1 =>
+                format!("kind=contents_response stream={stream_id} flags={msg_flags} bytes={}", requested_data.len()),
+            Self::TryEmpty => "kind=empty".into(),
+            Self::Files { files, .. } => format!("kind=files count={}", files.len()),
+            Self::NotifyCallback { .. } => "kind=notification".into(),
+            _ => return None,
+        })
+    }
+
     pub fn is_stopping_allowed(&self) -> bool {
         if let Self::FileStream(frame) = self {
             return matches!(frame.kind, file_stream::REQUEST | file_stream::DESCRIPTORS_REQUEST);
@@ -240,6 +264,8 @@ pub fn get_rx_cliprdr_server(conn_id: i32) -> Arc<TokioMutex<UnboundedReceiver<C
 }
 
 pub fn remove_channel_by_conn_id(conn_id: i32) {
+    #[cfg(target_os = "windows")]
+    platform::windows_source::cancel(conn_id);
     let mut lock = VEC_MSG_CHANNEL.write().unwrap();
     if let Some(index) = lock.iter().position(|x| x.conn_id == conn_id) {
         lock.remove(index);

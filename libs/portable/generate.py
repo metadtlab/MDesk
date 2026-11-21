@@ -5,11 +5,24 @@ import optparse
 from hashlib import md5
 import brotli
 import datetime
+from pathlib import Path
 
 # 4GB maximum
 length_count = 4
 # encoding
 encoding = 'utf-8'
+
+def validate_mdesk_components(folder: str, executable: str):
+    # Do not ship an installer that would immediately ask users to install the
+    # privacy plugin. Other products using this packer keep their own contents.
+    if Path(executable).name.lower() != 'mdesk.exe':
+        return
+    for relative in ('WindowInjection.dll', 'data/licenses/privacy-window-MIT.txt'):
+        component = Path(folder) / relative
+        if not component.is_file() or component.stat().st_size == 0:
+            raise ValueError(
+                f'Missing MDesk privacy component: {relative}. '
+                'Run flutter build windows before packaging.')
 
 # output: {path: (compressed_data, file_md5)}
 
@@ -101,6 +114,7 @@ if __name__ == '__main__':
     if not options.executable.startswith(folder):
         options.executable = folder + '/' + options.executable
     exe: str = os.path.abspath(options.executable)
+    validate_mdesk_components(folder, exe)
     if not exe.startswith(os.path.abspath(folder)):
         print("The executable must locate in source folder")
         exit(-1)

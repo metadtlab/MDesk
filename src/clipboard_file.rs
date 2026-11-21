@@ -2,6 +2,10 @@ use clipboard::ClipboardFile;
 use hbb_common::message_proto::*;
 use hbb_common::protobuf::Enum;
 
+/// Shared, non-rendering file-format probe for embedded hosts such as Mini.
+#[cfg(target_os = "windows")]
+pub use clipboard::platform::windows::has_file_clipboard;
+
 pub fn clip_2_msg(clip: ClipboardFile) -> Message {
     match clip {
         ClipboardFile::FileStream(f) => {

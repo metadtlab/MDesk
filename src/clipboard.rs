@@ -179,6 +179,9 @@ pub fn try_empty_clipboard_files(side: ClipboardSide, conn_id: i32) {
 
 #[cfg(target_os = "windows")]
 pub fn check_clipboard_cm() -> ResultType<MultiClipboards> {
+    if clipboard::platform::windows::has_file_clipboard() {
+        return Ok(MultiClipboards::new());
+    }
     let mut ctx = CLIPBOARD_CTX.lock().unwrap();
     if ctx.is_none() {
         match ClipboardContext::new() {
@@ -317,6 +320,12 @@ impl ClipboardContext {
     }
 
     pub fn get(&mut self, side: ClipboardSide, force: bool) -> ResultType<Vec<ClipboardData>> {
+        // File providers can render data lazily via OLE. Do not invoke them
+        // from the synchronous non-file service (including CM's IPC loop).
+        #[cfg(target_os = "windows")]
+        if clipboard::platform::windows::has_file_clipboard() {
+            return Ok(vec![]);
+        }
         let data = self.get_formats_filter(SUPPORTED_FORMATS, side, force)?;
         // We have a separate service named `file-clipboard` to handle file copy-paste.
         // We need to read the file urls because file copy may set the other clipboard formats such as text.

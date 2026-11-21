@@ -50,6 +50,7 @@ pub mod flutter;
 pub mod flutter_ffi;
 use common::*;
 mod auth_2fa;
+mod host_credentials;
 #[cfg(target_os = "linux")]
 mod registered_remote_users;
 #[cfg(feature = "cli")]

@@ -120,7 +120,7 @@ class ServerModel with ChangeNotifier {
       );
 
       debugPrint('ServerModel: Response status: ${response.statusCode}');
-      debugPrint('ServerModel: Response body: ${response.body}');
+      // The response can contain a password; never log the body.
 
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
@@ -129,31 +129,9 @@ class ServerModel with ChangeNotifier {
           debugPrint(
               'ServerModel: Custom config applied for ${customConfig?.appName}');
 
-          // API에서 받은 password가 있으면 실제 영구 비밀번호로 설정
-          debugPrint('=== ServerModel Password Setup ===');
-          debugPrint(
-              'ServerModel: API password from config = "${customConfig?.password}"');
-          debugPrint(
-              'ServerModel: API encryptedPassword = "${customConfig?.encryptedPassword}"');
-          debugPrint(
-              'ServerModel: password isEmpty = ${customConfig?.password.isEmpty}');
-
           if (customConfig != null && customConfig!.password.isNotEmpty) {
-            debugPrint(
-                'ServerModel: Setting permanent password: "${customConfig!.password}"');
-            await bind.mainSetPermanentPassword(
-                password: customConfig!.password);
-            debugPrint('ServerModel: Permanent password set from API');
-
-            // 설정 후 확인
-            final savedPw = await bind.mainGetPermanentPassword();
-            debugPrint(
-                'ServerModel: Saved permanent password (verify) = "$savedPw"');
-            debugPrint(
-                'ServerModel: Password match = ${savedPw == customConfig!.password}');
-          } else {
-            debugPrint(
-                'ServerModel: No password in config, skipping password setup');
+            final saved = await setPermanentPassword(customConfig!.password);
+            debugPrint('ServerModel: Permanent password update acknowledged: $saved');
           }
 
           // 현재 인증 방식 확인
@@ -564,10 +542,15 @@ class ServerModel with ChangeNotifier {
   }
 
   Future<bool> setPermanentPassword(String newPW) async {
-    await bind.mainSetPermanentPassword(password: newPW);
-    await Future.delayed(Duration(milliseconds: 500));
-    final pw = await bind.mainGetPermanentPassword();
-    return newPW == pw;
+    try {
+      final result = jsonDecode(await bind.mainGetCommon(
+          key: 'credential-permanent:set:$newPW')) as Map<String, dynamic>;
+      if (result['error'] != null) return false;
+      return await bind.mainGetCommon(
+              key: 'credential-permanent:check:$newPW') == 'true';
+    } catch (_) {
+      return false;
+    }
   }
 
   fetchID() async {

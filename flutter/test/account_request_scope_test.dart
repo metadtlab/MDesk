@@ -3,6 +3,19 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/models/account_request_scope.dart';
 
 void main() {
+  test('same-account re-login invalidates pending reads without logout', () {
+    final scope = AccountRequestScope()
+      ..update('imedix', '7', loginRevision: 1);
+    final oldRequest = scope.generation;
+    // Reject even before the reactive listener updates its cached scope.
+    expect(scope.accepts(oldRequest, 'imedix', '7', loginRevision: 2), isFalse);
+    expect(scope.update('imedix', '7', loginRevision: 2), isTrue);
+    expect(scope.accepts(oldRequest, 'imedix', '7', loginRevision: 2), isFalse);
+    expect(scope.accepts(scope.generation, 'imedix', '7', loginRevision: 2),
+        isTrue);
+    expect(scope.update('imedix', '7', loginRevision: 2), isFalse);
+  });
+
   test('switching accounts invalidates loaded data and pending responses',
       () async {
     final scope = AccountRequestScope();

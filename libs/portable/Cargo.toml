@@ -1,6 +1,6 @@
 [package]
 name = "rustdesk-portable-packer"
-version = "1.7.0"
+version = "1.8.2"
 edition = "2021"
 description = "MDesk Remote Desktop"
 

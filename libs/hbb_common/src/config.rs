@@ -51,6 +51,25 @@ lazy_static::lazy_static! {
 type Size = (i32, i32, i32, i32);
 type KeyPair = (Vec<u8>, Vec<u8>);
 
+// Selected explicitly by the Mini executable at every entry point, including
+// SYSTEM helpers. Never trust an environment variable to redirect privileged IO.
+#[cfg(windows)]
+static MINI_PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub fn enable_mini_profile() {
+    MINI_PROFILE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn runtime_namespace() -> String {
+    let name = APP_NAME.read().unwrap().clone();
+    #[cfg(windows)]
+    if MINI_PROFILE.load(std::sync::atomic::Ordering::SeqCst) {
+        return format!("{name}Mini");
+    }
+    name
+}
+
 lazy_static::lazy_static! {
     static ref CONFIG: RwLock<Config> = RwLock::new(Config::load());
     static ref CONFIG2: RwLock<Config2> = RwLock::new(Config2::load());
@@ -488,7 +507,7 @@ fn patch(path: PathBuf) -> PathBuf {
             if is_system_account {
                 // 현재 콘솔에 로그인한 사용자의 프로필 경로 가져오기
                 if let Some(user_profile) = get_console_user_profile_path() {
-                    let app_name = APP_NAME.read().unwrap().clone();
+                    let app_name = runtime_namespace();
                     let user_config_path =
                         format!("{}\\AppData\\Roaming\\{}\\config", user_profile, app_name);
                     log::info!(
@@ -1029,14 +1048,42 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
 }
 
 impl Config {
+    /// Read a stopped installed host's identity without migrations or writes.
+    #[cfg(windows)]
+    pub fn read_host_identity(path: &Path) -> crate::ResultType<Self> {
+        let mut identity: Self = toml::from_str(&std::fs::read_to_string(path)?)
+            .map_err(|_| anyhow::anyhow!("Installed host identity is unreadable"))?;
+        if !identity.enc_id.is_empty() {
+            let (id, decrypted, _) = decrypt_str_or_original(&identity.enc_id, PASSWORD_ENC_VERSION);
+            if !decrypted { anyhow::bail!("Installed host ID could not be decrypted"); }
+            identity.id = id;
+        }
+        Ok(identity)
+    }
+
+    /// Copy only identity, never the installed account/password/approval policy.
+    /// Call before host startup. The installed profile is never opened for writing.
+    #[cfg(windows)]
+    pub fn adopt_mini_host_identity(mut identity: Self) -> crate::ResultType<()> {
+        if !MINI_PROFILE.load(std::sync::atomic::Ordering::SeqCst)
+            || identity.id.is_empty() || identity.key_pair.0.len() != 64
+            || identity.key_pair.1.len() != 32
+        { anyhow::bail!("A complete installed host identity is required for Mini handover"); }
+        identity.password.clear();
+        identity.salt.clear();
+        let mut current = CONFIG.write().unwrap();
+        identity.try_store_password(true)?;
+        *KEY_PAIR.lock().unwrap() = Some(identity.key_pair.clone());
+        *current = identity;
+        Ok(())
+    }
+
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
         suffix: &str,
     ) -> T {
         let file = Self::file_(suffix);
         let cfg = load_path(file);
-        if suffix.is_empty() {
-            log::trace!("{:?}", cfg);
-        }
+        // Config includes credentials; never log its Debug representation.
         cfg
     }
 
@@ -1050,9 +1097,11 @@ impl Config {
     fn load() -> Config {
         let mut config = Config::load_::<Config>("");
         let mut store = false;
-        let (password, _, store1) = decrypt_str_or_original(&config.password, PASSWORD_ENC_VERSION);
-        config.password = password;
-        store |= store1;
+        if !crate::credentials::is_record(&config.password) {
+            let (password, _, store1) = decrypt_str_or_original(&config.password, PASSWORD_ENC_VERSION);
+            config.password = password;
+            store |= store1;
+        }
         let mut id_valid = false;
         let (id, encrypted, store2) = decrypt_str_or_original(&config.enc_id, PASSWORD_ENC_VERSION);
         if encrypted {
@@ -1091,12 +1140,69 @@ impl Config {
     }
 
     fn store(&self) {
+        if let Err(err) = self.try_store() {
+            log::error!("Failed to commit host configuration: {err}");
+        }
+    }
+
+    fn try_store(&self) -> crate::ResultType<()> {
+        self.try_store_password(false)
+    }
+
+    fn try_store_password(&self, replace_password: bool) -> crate::ResultType<()> {
+        let path = Self::file();
+        let _lock = crate::credentials::FileLock::acquire(&path)?;
         let mut config = self.clone();
-        config.password =
-            encrypt_str_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+        // A long-lived UI may still cache the pre-migration password. Ordinary
+        // ID/options writes must not restore it over the updated host's record.
+        if !replace_password && path.exists() {
+            let stored: Config = confy::load_path(&path)
+                .map_err(|_| anyhow::anyhow!("host configuration unreadable; unchanged"))?;
+            config.password = stored.password;
+            if !stored.salt.is_empty() { config.salt = stored.salt; }
+            // Preserve the exact stored bytes, including damaged or unknown
+            // legacy data. An unrelated save must not re-encrypt that data as
+            // if it were a newly supplied password.
+            return config.store_serialized_unlocked();
+        }
+        config.store_password_unlocked()
+    }
+
+    // Caller holds the stable sidecar lock through read/modify/commit.
+    fn store_password_unlocked(&self) -> crate::ResultType<()> {
+        let mut config = self.clone();
+        if !crate::credentials::is_record(&config.password) {
+            config.password =
+                encrypt_str_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+        }
+        config.store_serialized_unlocked()
+    }
+
+    fn store_serialized_unlocked(&self) -> crate::ResultType<()> {
+        let mut config = self.clone();
         config.enc_id = encrypt_str_or_original(&config.id, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
         config.id = "".to_owned();
-        Config::store_(&config, "");
+        crate::credentials::atomic_write(&Self::file(), toml::to_string_pretty(&config)?.as_bytes())
+    }
+
+    fn refresh_credential_unlocked(&mut self) -> crate::ResultType<()> {
+        let path = Self::file();
+        if path.exists() {
+            let stored: Config = confy::load_path(&path)
+                .map_err(|_| anyhow::anyhow!("host configuration unreadable; unchanged"))?;
+            self.password = if crate::credentials::is_record(&stored.password) {
+                crate::credentials::validate_record(&stored.password)?;
+                stored.password
+            } else {
+                let (plain, decrypted, _) = decrypt_str_or_original(&stored.password, PASSWORD_ENC_VERSION);
+                if stored.password.starts_with(PASSWORD_ENC_VERSION) && !decrypted {
+                    anyhow::bail!("legacy credential could not be decrypted; unchanged");
+                }
+                plain
+            };
+            self.salt = stored.salt;
+        }
+        Ok(())
     }
 
     pub fn file() -> PathBuf {
@@ -1148,7 +1254,7 @@ impl Config {
         #[cfg(test)]
         {
             return TEST_CONFIG_ROOT
-                .join(APP_NAME.read().unwrap().as_str())
+                .join(runtime_namespace())
                 .join("config")
                 .join(p);
         }
@@ -1167,7 +1273,7 @@ impl Config {
             // Windows: AppData\Roaming\{APP_NAME}\config 경로 사용
             // 이 경로는 포터블/일반 모드 모두 동일하게 사용됨
             if let Some(project) =
-                directories_next::ProjectDirs::from("", &org, &APP_NAME.read().unwrap())
+                directories_next::ProjectDirs::from("", &org, &runtime_namespace())
             {
                 let mut path = patch(project.config_dir().to_path_buf());
                 path.push(p);
@@ -1222,7 +1328,7 @@ impl Config {
             // https://docs.microsoft.com/en-us/windows/win32/ipc/pipe-names
             format!(
                 "\\\\.\\pipe\\{}\\query{}",
-                *APP_NAME.read().unwrap(),
+                runtime_namespace(),
                 postfix
             )
         }
@@ -1682,6 +1788,12 @@ impl Config {
     }
 
     pub fn set_permanent_password(password: &str) {
+        if let Err(err) = Self::try_set_permanent_password(password) {
+            log::error!("Permanent password was not changed: {err}");
+        }
+    }
+
+    pub fn try_set_permanent_password(password: &str) -> crate::ResultType<()> {
         if HARD_SETTINGS
             .read()
             .unwrap()
@@ -1689,16 +1801,44 @@ impl Config {
             .map_or(false, |v| v == password)
         {
             if CONFIG.read().unwrap().password.is_empty() {
-                return;
+                return Ok(());
             }
         }
         let mut config = CONFIG.write().unwrap();
-        if password == config.password {
-            return;
+        let _file_lock = crate::credentials::FileLock::acquire(&Self::file())?;
+        let mut next = config.clone();
+        next.refresh_credential_unlocked()?;
+        let unchanged = password == next.password || crate::credentials::verify_password(&next.password, password.as_bytes());
+        if unchanged && (password.is_empty() || crate::credentials::is_record(&next.password)) {
+            *config = next;
+            return Ok(());
         }
-        config.password = password.into();
-        config.store();
-        Self::clear_trusted_devices();
+        if next.salt.is_empty() { next.salt = Self::get_auto_password(6); }
+        next.password = if password.is_empty() { String::new() }
+            else { crate::credentials::create(password, &next.salt)? };
+        next.store_password_unlocked()?;
+        *config = next;
+        drop(config);
+        if !unchanged { Self::clear_trusted_devices(); }
+        Ok(())
+    }
+
+    /// Called by the updated host, never as a side effect of opening the UI.
+    /// Commit before publishing the verifier; on failure the old credential lives on.
+    pub fn migrate_permanent_password() -> crate::ResultType<bool> {
+        let mut config = CONFIG.write().unwrap();
+        let _file_lock = crate::credentials::FileLock::acquire(&Self::file())?;
+        let mut next = config.clone();
+        next.refresh_credential_unlocked()?;
+        if next.password.is_empty() || crate::credentials::is_record(&next.password) {
+            *config = next;
+            return Ok(false);
+        }
+        if next.salt.is_empty() { next.salt = Self::get_auto_password(6); }
+        next.password = crate::credentials::create(&next.password, &next.salt)?;
+        next.store_password_unlocked()?;
+        *config = next;
+        Ok(true)
     }
 
     pub fn get_permanent_password() -> String {
@@ -1716,17 +1856,39 @@ impl Config {
         if salt == config.salt {
             return;
         }
-        config.salt = salt.into();
-        config.store();
+        if crate::credentials::is_record(&config.password)
+            || LocalConfig::get_option_from_file("registered_remote_users").contains("mdesk-credential-") {
+            log::warn!("Refusing to rotate a salt used by compatibility credentials");
+            return;
+        }
+        let mut next = config.clone(); next.salt = salt.into();
+        match next.try_store_password(true) {
+            Ok(()) => *config = next,
+            Err(error) => log::error!("Host salt was not changed: {error}"),
+        }
+    }
+
+    pub fn has_persisted_salt(salt: &str) -> bool {
+        !salt.is_empty() && confy::load_path::<Config>(Self::file())
+            .map(|config| config.salt == salt).unwrap_or(false)
     }
 
     pub fn get_salt() -> String {
-        let mut salt = CONFIG.read().unwrap().salt.clone();
-        if salt.is_empty() {
-            salt = Config::get_auto_password(6);
-            Config::set_salt(&salt);
+        let mut config = CONFIG.write().unwrap();
+        if config.salt.is_empty() {
+            let result = (|| -> crate::ResultType<()> {
+                let _file_lock = crate::credentials::FileLock::acquire(&Self::file())?;
+                config.refresh_credential_unlocked()?;
+                if !config.salt.is_empty() { return Ok(()); }
+                config.salt = Self::get_auto_password(6);
+                config.store_password_unlocked()
+            })();
+            if let Err(error) = result {
+                log::error!("Host salt could not be persisted; credential migration will be deferred: {error}");
+            }
+            if config.salt.is_empty() { config.salt = Self::get_auto_password(6); }
         }
-        salt
+        config.salt.clone()
     }
 
     pub fn set_socks(socks: Option<Socks5Server>) {
@@ -1904,13 +2066,22 @@ impl Config {
         return CONFIG.read().unwrap().clone();
     }
 
-    pub fn set(cfg: Config) -> bool {
+    pub fn set(mut cfg: Config) -> bool {
         let mut lock = CONFIG.write().unwrap();
+        if crate::credentials::is_record(&lock.password) && !cfg.password.is_empty()
+            && !crate::credentials::is_record(&cfg.password) {
+            // A mixed-version process must not roll an already migrated host
+            // back to a cached recoverable password through background sync.
+            cfg.password = lock.password.clone(); cfg.salt = lock.salt.clone();
+        }
         if *lock == cfg {
             return false;
         }
+        if let Err(error) = cfg.try_store_password(true) {
+            log::error!("Configuration sync was not committed: {error}");
+            return false;
+        }
         *lock = cfg;
-        lock.store();
         true
     }
 
@@ -2366,12 +2537,29 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
+    /// Credential updates must not acknowledge a failed write or overwrite a
+    /// list changed since it was read. Existing secrets remain usable on error.
+    pub fn commit_registered_users(expected: &str, updated: &str) -> crate::ResultType<()> {
+        let mut cached = LOCAL_CONFIG.write().unwrap();
+        let path = Config::file_("_local");
+        let _lock = crate::credentials::FileLock::acquire(&path)?;
+        let mut latest: LocalConfig = if path.exists() {
+            confy::load_path(&path).map_err(|_| anyhow::anyhow!("local configuration unreadable; unchanged"))?
+        } else { Self::default() };
+        let current = latest.options.get("registered_remote_users").map(String::as_str).unwrap_or("");
+        if current != expected { anyhow::bail!("registered users changed; reload before saving"); }
+        latest.options.insert("registered_remote_users".into(), updated.into());
+        crate::credentials::atomic_write(&path, toml::to_string_pretty(&latest)?.as_bytes())?;
+        *cached = latest;
+        Ok(())
+    }
+
     fn load() -> LocalConfig {
         Config::load_::<LocalConfig>("_local")
     }
 
-    fn store(&self) {
-        Config::store_(self, "_local");
+    fn store(&self) -> crate::ResultType<()> {
+        crate::credentials::atomic_write(&Config::file_("_local"), toml::to_string_pretty(self)?.as_bytes())
     }
 
     /// Update the latest on-disk local configuration instead of blindly
@@ -2383,9 +2571,22 @@ impl LocalConfig {
         F: FnOnce(&mut LocalConfig) -> bool,
     {
         let mut cached = LOCAL_CONFIG.write().unwrap();
-        let mut latest = Self::load();
+        let _lock = match crate::credentials::FileLock::acquire(&Config::file_("_local")) {
+            Ok(lock) => lock,
+            Err(error) => { log::error!("Local configuration lock failed: {error}"); return; }
+        };
+        let path = Config::file_("_local");
+        let mut latest = if path.exists() {
+            match confy::load_path::<LocalConfig>(&path) {
+                Ok(config) => config,
+                Err(_) => { log::error!("Local configuration unreadable; unchanged"); return; }
+            }
+        } else { Self::default() };
         if update(&mut latest) {
-            latest.store();
+            if let Err(error) = latest.store() {
+                log::error!("Local configuration was not committed: {error}");
+                return;
+            }
         }
         *cached = latest;
     }
@@ -2640,7 +2841,7 @@ impl UserDefaultConfig {
                 self.get_string(key, "balanced", vec!["best", "low", "custom"])
             }
             keys::OPTION_CODEC_PREFERENCE => {
-                self.get_string(key, "auto", vec!["vp8", "vp9", "av1", "h264", "h265"])
+                self.get_string(key, "auto", vec!["vp8", "vp9", "av1", "h264", "h265", "pyrowave"])
             }
             keys::OPTION_CUSTOM_IMAGE_QUALITY => self.get_num_string(key, 50.0, 10.0, 0xFFF as f64),
             keys::OPTION_CUSTOM_FPS => self.get_num_string(key, 30.0, 5.0, 120.0),
@@ -3189,9 +3390,24 @@ pub fn persist_recording_options() {
         Config::set_option(keys::OPTION_ALLOW_AUTO_RECORD_INCOMING.to_owned(), incoming);
     }
 
-    let outgoing = LocalConfig::get_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING);
-    if !outgoing.is_empty() {
-        LocalConfig::set_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING.to_owned(), outgoing);
+    #[cfg(windows)]
+    LocalConfig::update_and_store(|local| {
+        // The UI and each new session run this startup hook. Commit the reset and
+        // its marker together under the local profile lock so a later opt-in wins.
+        const RESET_DONE: &str = "outgoing-recording-default-off-202611";
+        if local.options.contains_key(RESET_DONE) {
+            return false;
+        }
+        local.options.insert(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING.into(), "N".into());
+        local.options.insert(RESET_DONE.into(), "Y".into());
+        true
+    });
+    #[cfg(not(windows))]
+    {
+        let outgoing = LocalConfig::get_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING);
+        if !outgoing.is_empty() {
+            LocalConfig::set_option(keys::OPTION_ALLOW_AUTO_RECORD_OUTGOING.to_owned(), outgoing);
+        }
     }
 }
 
@@ -3259,6 +3475,7 @@ pub mod keys {
     pub const OPTION_CUSTOM_IMAGE_QUALITY: &str = "custom_image_quality";
     pub const OPTION_CUSTOM_FPS: &str = "custom-fps";
     pub const OPTION_CODEC_PREFERENCE: &str = "codec-preference";
+    pub const OPTION_DESKTOP_REGION_UPDATES: &str = "desktop-region-updates";
     pub const OPTION_SYNC_INIT_CLIPBOARD: &str = "sync-init-clipboard";
     pub const OPTION_THEME: &str = "theme";
     pub const OPTION_LANGUAGE: &str = "lang";
@@ -3627,6 +3844,135 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn mini_profile_preserves_installed_identity_and_settings() {
+        // The profile choice is process-wide. Exercise it alone in a fresh test
+        // process so other credential tests retain their ordinary test profile.
+        const CHILD: &str = "MDESK_MINI_PROFILE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "config::tests::mini_profile_preserves_installed_identity_and_settings", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        crate::tcp::init_sodium().unwrap();
+        let (pk, sk) = sign::gen_keypair();
+        let installed = Config { id: "12345678".into(), password: "synthetic installed password".into(),
+            salt: "existing salt".into(), key_pair: (sk.0.to_vec(), pk.0.to_vec()), ..Default::default() };
+        installed.try_store_password(true).unwrap();
+        let installed_file = Config::file();
+        let installed_bytes = fs::read(&installed_file).unwrap();
+        let installed_pipe = Config::ipc_path("");
+        let settings = Config2 { options: HashMap::from([("approve-mode".into(), "password".into())]), ..Default::default() };
+        settings.store();
+        let installed_settings = Config2::file();
+        let settings_bytes = fs::read(&installed_settings).unwrap();
+
+        let identity = Config::read_host_identity(&installed_file).unwrap();
+        assert_eq!(identity.id, installed.id);
+        enable_mini_profile();
+        assert_ne!(Config::file(), installed_file);
+        assert_ne!(Config::ipc_path(""), installed_pipe);
+        assert!(Config::ipc_path("_cm").contains("MDeskMini"));
+        Config::adopt_mini_host_identity(identity).unwrap();
+        assert_eq!(Config::get_id(), installed.id);
+        assert_eq!(Config::get_key_pair(), installed.key_pair);
+        assert!(Config::get_permanent_password().is_empty());
+        Config::set_permanent_password("synthetic Mini password");
+        Config::set_option("approve-mode".into(), "click".into());
+        assert_eq!(fs::read(installed_file).unwrap(), installed_bytes);
+        assert_eq!(fs::read(installed_settings).unwrap(), settings_bytes);
+        let mini_before = fs::read(Config::file()).unwrap();
+        assert!(Config::adopt_mini_host_identity(Config::default()).is_err());
+        assert_eq!(fs::read(Config::file()).unwrap(), mini_before);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn credential_migration_recovers_after_locked_files_and_stale_processes() {
+        use crate::credentials;
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        // All paths resolve under TEST_CONFIG_ROOT, never the installed profile.
+        let original = CONFIG.read().unwrap().clone();
+        let mut old = original.clone();
+        old.password = "synthetic old password".into();
+        old.salt = "salt01".into();
+        old.try_store_password(true).unwrap();
+        *CONFIG.write().unwrap() = old.clone();
+        let before = fs::read(Config::file()).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(Config::file()).unwrap();
+        assert!(Config::migrate_permanent_password().is_err());
+        assert_eq!(fs::read(Config::file()).unwrap(), before);
+        assert_eq!(Config::get_permanent_password(), old.password);
+        assert_eq!(Config::get_salt(), "salt01");
+        drop(held);
+        assert!(Config::migrate_permanent_password().unwrap());
+        let migrated = Config::get_permanent_password();
+        assert!(credentials::is_record(&migrated));
+        assert!(credentials::verify_password(&migrated, old.password.as_bytes()));
+        assert_eq!(Config::get_salt(), "salt01");
+        // Simulate an old in-memory snapshot writing an unrelated setting.
+        old.try_store().unwrap();
+        assert_eq!(Config::load().password, migrated);
+        *CONFIG.write().unwrap() = old.clone();
+        assert!(!Config::migrate_permanent_password().unwrap());
+        assert_eq!(Config::get_permanent_password(), migrated);
+        Config::try_set_permanent_password(&old.password).unwrap();
+        assert_eq!(Config::get_permanent_password(), migrated);
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(Config::file()).unwrap();
+        assert!(Config::try_set_permanent_password("new test password").is_err());
+        assert_eq!(Config::get_permanent_password(), migrated);
+        drop(held);
+        Config::try_set_permanent_password("new test password").unwrap();
+        assert_eq!(Config::get_salt(), "salt01");
+        assert!(!credentials::verify_password(&Config::get_permanent_password(), old.password.as_bytes()));
+        let mut cleared = Config::get();
+        cleared.password.clear();
+        assert!(Config::set(cleared));
+        assert!(CONFIG.read().unwrap().password.is_empty());
+        assert!(Config::load().password.is_empty());
+        let mut damaged = old.clone();
+        damaged.password = "00broken".into();
+        let damaged_bytes = toml::to_string_pretty(&damaged).unwrap();
+        fs::write(Config::file(), &damaged_bytes).unwrap();
+        assert!(Config::migrate_permanent_password().is_err());
+        assert_eq!(fs::read_to_string(Config::file()).unwrap(), damaged_bytes);
+        old.try_store().unwrap();
+        let still_damaged: Config = confy::load_path(Config::file()).unwrap();
+        assert_eq!(still_damaged.password, "00broken");
+        old.try_store_password(true).unwrap();
+
+        let local_path = Config::file_("_local");
+        let original_local = LOCAL_CONFIG.read().unwrap().clone();
+        let json = r#"[{"id":"operator","connectionPassword":"synthetic password"}]"#;
+        let mut local = original_local.clone();
+        local.options.insert("registered_remote_users".into(), json.into());
+        local.store().unwrap();
+        *LOCAL_CONFIG.write().unwrap() = local;
+        let updated = credentials::migrate_registered(json, "salt01").unwrap();
+        let before = fs::read(&local_path).unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&local_path).unwrap();
+        assert!(LocalConfig::commit_registered_users(json, &updated).is_err());
+        assert_eq!(fs::read(&local_path).unwrap(), before);
+        assert_eq!(LocalConfig::get_option("registered_remote_users"), json);
+        drop(held);
+        LocalConfig::commit_registered_users(json, &updated).unwrap();
+        assert!(LocalConfig::commit_registered_users(json, "[]").is_err());
+        LocalConfig::set_option("synthetic-option".into(), "keep".into());
+        assert_eq!(LocalConfig::get_option_from_file("registered_remote_users"), updated);
+        // A corrupt config must not be replaced with defaults on an unrelated write.
+        fs::write(&local_path, b"not valid toml [").unwrap();
+        LocalConfig::set_option("synthetic-option".into(), "changed".into());
+        assert_eq!(fs::read(&local_path).unwrap(), b"not valid toml [");
+        assert!(LocalConfig::commit_registered_users("", "[]").is_err());
+        original_local.store().unwrap();
+        *LOCAL_CONFIG.write().unwrap() = original_local;
+        original.try_store_password(true).unwrap();
+        *CONFIG.write().unwrap() = original;
+    }
 
     #[test]
     fn test_config_paths_are_isolated() {

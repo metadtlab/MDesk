@@ -3,6 +3,15 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <string.h>
+#define COBJMACROS
+#include <windows.h>
+static BOOL simulated_origin;
+static BOOL WINAPI test_format_available(UINT format)
+{
+    if (simulated_origin && format == RegisterClipboardFormatW(L"MDesk.ClipboardFile.Origin.v1"))
+        return TRUE;
+    return IsClipboardFormatAvailable(format);
+}
 static int fail_next_realloc;
 static void *test_realloc(void *ptr, size_t size)
 {
@@ -10,10 +19,37 @@ static void *test_realloc(void *ptr, size_t size)
     return realloc(ptr, size);
 }
 #define realloc test_realloc
+#define IsClipboardFormatAvailable test_format_available
 #include "../libs/clipboard/src/windows/wf_cliprdr.c"
 #undef realloc
+#undef IsClipboardFormatAvailable
 
 static unsigned reads, releases;
+static char last_trace[896];
+static unsigned trace_count;
+static HANDLE source_entered, source_resume, source_finished;
+static DWORD source_thread;
+static LONG source_calls;
+int mdesk_clipboard_run_source_request(CliprdrClientContext *context)
+{
+    wfClipboard *cb = context->Custom;
+    InterlockedIncrement(&source_calls);
+    source_thread = GetCurrentThreadId();
+    /* Simulate a provider pumping a nested window message during GetData. */
+    SendMessage(cb->hwnd, WM_CLIPRDR_MESSAGE, SOURCE_REQUEST, 0);
+    assert(source_calls == 1);
+    SetEvent(source_entered);
+    assert(WaitForSingleObject(source_resume, 5000) == WAIT_OBJECT_0);
+    SetEvent(source_finished);
+    return 0;
+}
+void mdesk_clipboard_trace(const char *message)
+{
+    snprintf(last_trace, sizeof(last_trace), "%s", message);
+    trace_count++;
+    /* A logger can call Win32 APIs; tracing must preserve the caller's error. */
+    SetLastError(ERROR_ACCESS_DENIED);
+}
 UINT64 mdesk_clipboard_remote_generation(UINT32 conn) { return 77; }
 HANDLE mdesk_clipboard_find_first_file(const WCHAR *path, WIN32_FIND_DATAW *data)
 { return FindFirstFileW(path, data); }
@@ -173,12 +209,122 @@ static void format_map_growth_and_rejection(void)
     free(cb.format_mappings);
 }
 
+static UINT test_timeout_notification(UINT32 conn, const NOTIFICATION_MESSAGE *msg)
+{
+    assert(conn == 23);
+    assert(!strcmp(msg->msg, "clipboard_wait_response_timeout_tip"));
+    return CHANNEL_RC_OK;
+}
+
+static void native_trace_preserves_errors_and_exposes_wait_outcome(void)
+{
+    SetLastError(ERROR_FILE_NOT_FOUND);
+    cliprdr_trace(23, "test.error", "format=%u", 456u);
+    assert(GetLastError() == ERROR_FILE_NOT_FOUND);
+    assert(strstr(last_trace, "conn=23") && strstr(last_trace, "format=456"));
+    assert(strstr(last_trace, "tid=") && strstr(last_trace, "seq=") && strstr(last_trace, "owner_pid="));
+    /* Zero timeout exercises the actual timeout path without a long sleep. */
+    wfClipboard cb = {0}; CliprdrClientContext context = {0};
+    cb.context = &context; cb.requestedFormatId = 456;
+    cb.formatDataRespEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    context.NotifyClipboardMsg = test_timeout_notification;
+    BOOL received = FALSE; void *data = NULL;
+    assert(wait_response_event(23, &cb, cb.formatDataRespEvent, &received, &data) != CHANNEL_RC_OK);
+    assert(strstr(last_trace, "stage=response.wait.timeout") && strstr(last_trace, "format=456"));
+    context.ResponseWaitTimeoutSecs = 1;
+    data = &context;
+    SetEvent(cb.formatDataRespEvent);
+    assert(wait_response_event(23, &cb, cb.formatDataRespEvent, &received, &data) == CHANNEL_RC_OK);
+    assert(strstr(last_trace, "stage=response.wait.end") && strstr(last_trace, "rc=0"));
+    CloseHandle(cb.formatDataRespEvent);
+}
+
+static UINT source_failure(CliprdrClientContext *context, const CLIPRDR_FORMAT_DATA_RESPONSE *reply)
+{
+    assert(reply->connID == 37 && reply->msgFlags == CB_RESPONSE_FAIL && reply->dataLen == 0);
+    return CHANNEL_RC_OK;
+}
+
+static void native_origin_does_not_request_remote_metadata(void)
+{
+    wfClipboard cb = {0}; CliprdrClientContext context = {0};
+    context.Custom = &cb; cb.context = &context;
+    context.ClientFormatDataResponse = source_failure;
+    CLIPRDR_FORMAT_DATA_REQUEST request = {0};
+    request.connID = 37; request.requestedFormatId = RegisterClipboardFormat(CFSTR_FILEDESCRIPTORW);
+    simulated_origin = TRUE;
+    assert(cliprdr_send_format_list(&cb, 37) == CHANNEL_RC_OK);
+    assert(wf_cliprdr_server_format_data_request(&context, &request) != CHANNEL_RC_OK);
+    simulated_origin = FALSE;
+    assert(!cb.fileDescriptor && !cb.source_stream);
+
+    IDataObject *object = NULL;
+    FILE_OBJECT_REQUEST offer = {37, 0, request.requestedFormatId};
+    assert(wf_create_file_obj(&offer, &cb, &object));
+    FORMATETC format = {RegisterClipboardFormatW(MDESK_FILE_ORIGIN), NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+    STGMEDIUM medium = {0};
+    assert(IDataObject_QueryGetData(object, &format) == S_OK);
+    /* copied=FALSE and generation=0: the marker must still be immediate. */
+    assert(IDataObject_GetData(object, &format, &medium) == S_OK);
+    DWORD *marker = GlobalLock(medium.hGlobal);
+    assert(marker && *marker == 1);
+    GlobalUnlock(medium.hGlobal); ReleaseStgMedium(&medium);
+    format.tymed = TYMED_ISTREAM;
+    assert(IDataObject_GetData(object, &format, &medium) == DV_E_FORMATETC);
+    IDataObject_Release(object);
+}
+
+static BOOL WINAPI ignore_listener(HWND window) { return TRUE; }
+static DWORD WINAPI test_source_sta(void *arg)
+{
+    wfClipboard *cb = arg;
+    assert(SUCCEEDED(OleInitialize(NULL)));
+    cb->AddClipboardFormatListener = ignore_listener;
+    cb->RemoveClipboardFormatListener = ignore_listener;
+    assert(create_cliprdr_window(cb) == 0);
+    SetEvent(source_finished); // window ready
+    MSG message;
+    while (GetMessage(&message, NULL, 0, 0) > 0) DispatchMessage(&message);
+    DestroyWindow(cb->hwnd);
+    OleUninitialize();
+    return 0;
+}
+
+static void native_slow_source_leaves_dispatch_and_cleanup_responsive(void)
+{
+    wfClipboard cb = {0}; CliprdrClientContext context = {0};
+    context.Custom = &cb; cb.context = &context;
+    source_entered = CreateEvent(NULL, TRUE, FALSE, NULL);
+    source_resume = CreateEvent(NULL, TRUE, FALSE, NULL);
+    source_finished = CreateEvent(NULL, TRUE, FALSE, NULL);
+    DWORD tid;
+    HANDLE thread = CreateThread(NULL, 0, test_source_sta, &cb, 0, &tid);
+    assert(thread && WaitForSingleObject(source_finished, 5000) == WAIT_OBJECT_0);
+    ResetEvent(source_finished);
+    assert(wf_cliprdr_post_source(&context));
+    assert(WaitForSingleObject(source_entered, 5000) == WAIT_OBJECT_0);
+    assert(source_thread == tid && source_thread != GetCurrentThreadId());
+    /* The source cannot finish until this caller releases it. Both operations
+     * must return now, independently of the blocked OLE source. */
+    assert(empty_cliprdr(&context, 37));
+    assert(WaitForSingleObject(source_finished, 0) == WAIT_TIMEOUT);
+    legacy_response_correlation();
+    SetEvent(source_resume);
+    assert(WaitForSingleObject(source_finished, 5000) == WAIT_OBJECT_0);
+    PostThreadMessage(tid, WM_QUIT, 0, 0);
+    assert(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    CloseHandle(thread); CloseHandle(source_entered); CloseHandle(source_resume); CloseHandle(source_finished);
+}
+
 int main(void)
 {
     native_read_seek_eof_and_release();
     legacy_response_correlation();
     native_descriptor_ownership_survives_new_copy();
     format_map_growth_and_rejection();
-    puts("native clipboard tests passed: streams, descriptor ownership, response isolation, format limits and allocation failure");
+    native_trace_preserves_errors_and_exposes_wait_outcome();
+    native_origin_does_not_request_remote_metadata();
+    native_slow_source_leaves_dispatch_and_cleanup_responsive();
+    puts("native clipboard tests passed: streams, descriptors, response isolation, format limits, traces, origin filtering, STA dispatch/reentrancy and nonblocking cleanup");
     return 0;
 }

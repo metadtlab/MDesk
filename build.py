@@ -3,6 +3,7 @@
 import os
 import pathlib
 import platform
+import subprocess
 import zipfile
 import urllib.request
 import shutil
@@ -713,6 +714,10 @@ def build_msi(version, dist_dir=None):
 
 def build_flutter_windows(version, features, skip_portable_pack):
     root_dir = os.getcwd()
+    if 'vram' in features.split(','):
+        subprocess.run(['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+                        '-File', os.path.join(root_dir, 'tools', 'prepare_pyrowave.ps1')], check=True)
+        os.environ['MDESK_BUNDLE_PYROWAVE'] = '1'
     # Runner.rc를 MDesk로 임시 수정 (빌드 전)
     rc_backup = modify_runner_rc_for_mdesk()
     

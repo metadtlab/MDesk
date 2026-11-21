@@ -492,6 +492,9 @@ fn get_mime_type(codec: DataFormat) -> &'static str {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct HwCodecConfig {
+    #[cfg(all(windows, feature = "vram"))]
+    #[serde(default)]
+    pub pyrowave: bool,
     #[serde(default)]
     pub signature: u64,
     #[serde(default)]
@@ -520,6 +523,10 @@ struct HwCodecConfig2 {
 // portable: ui start check process, check process send to ui
 // sciter and unilink: get from ipc server
 impl HwCodecConfig {
+    #[cfg(all(test, windows, feature = "vram"))]
+    pub(crate) fn swap_test_config(value: Option<Self>) -> Option<Self> {
+        std::mem::replace(&mut *CONFIG.lock().unwrap(), value)
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn set(config: String) {
         let config = serde_json::from_str(&config).unwrap_or_default();
@@ -534,6 +541,8 @@ impl HwCodecConfig {
         );
         *CONFIG.lock().unwrap() = Some(config);
         *CONFIG_SET_BY_IPC.lock().unwrap() = true;
+        #[cfg(all(windows, feature = "vram"))]
+        crate::codec::Encoder::update(crate::codec::EncodingUpdate::Check);
     }
 
     pub fn get() -> HwCodecConfig {
@@ -713,6 +722,8 @@ pub fn check_available_hwcodec() -> String {
     #[cfg(not(feature = "vram"))]
     let vram_string = "".to_owned();
     let c = HwCodecConfig {
+        #[cfg(all(windows, feature = "vram"))]
+        pyrowave: crate::pyrowave::probe().map_err(|e| log::info!("PyroWave probe: {e}")).is_ok(),
         ram_encode: Encoder::available_encoders(ctx, Some(vram_string)),
         ram_decode: Decoder::available_decoders(),
         #[cfg(feature = "vram")]

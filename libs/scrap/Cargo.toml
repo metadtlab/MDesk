@@ -16,6 +16,9 @@ linux-pkg-config = ["dep:pkg-config"]
 hwcodec = ["dep:hwcodec"]
 vram = ["hwcodec/vram"]
 
+[target.'cfg(windows)'.dependencies]
+libloading = "0.8"
+
 [dependencies]
 cfg-if = "1.0"
 num_cpus = "1.15"
@@ -47,6 +50,7 @@ docopt = "1.1"
 quest = "0.3"
 
 [build-dependencies]
+cc = "1"
 target_build_utils = "0.3"
 bindgen = "0.65"
 pkg-config = { version = "0.3.27", optional = true }

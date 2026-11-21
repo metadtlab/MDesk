@@ -40,3 +40,12 @@ fn compress_with(data: &[u8], c: &RefCell<io::Result<Compressor<'static>>>) -> V
 pub fn decompress(data: &[u8]) -> Vec<u8> {
     zstd::decode_all(data).unwrap_or_default()
 }
+
+/// Bound both allocation and output for protocol fields with a known size.
+pub fn decompress_exact(data: &[u8], expected: usize) -> io::Result<Vec<u8>> {
+    let result = zstd::bulk::decompress(data, expected)?;
+    if result.len() != expected {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected decompressed size"));
+    }
+    Ok(result)
+}

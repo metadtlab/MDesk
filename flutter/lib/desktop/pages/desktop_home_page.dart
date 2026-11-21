@@ -69,7 +69,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     // 원격 진행 중에도 메인 MDesk UI 조작 가능하도록 차단 오버레이 비사용
     return Obx(() {
       final isAgentMode =
-          normalizeUserExperienceMode(_userExperienceMode.value) ==
+          gFFI.userModel.userExperienceMode(_userExperienceMode.value) ==
               kUserExperienceModeAgent;
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -93,16 +93,12 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     final isOutgoingOnly = bind.isOutgoingOnly();
     final children = <Widget>[
       if (!isOutgoingOnly) buildPresetPasswordWarning(),
-      if (bind.isCustomClient())
-        Align(
-          alignment: Alignment.center,
-          child: loadPowered(context),
-        ),
       Align(
         alignment: Alignment.center,
         child: loadLogo(),
       ),
       _buildVersionLabel(context),
+      Obx(() => buildUpdateNotice(stateGlobal.updateUrl.value)),
       buildTip(context),
       if (!isOutgoingOnly) buildIDBoard(context),
       if (!isOutgoingOnly) buildPasswordBoard(context),
@@ -201,7 +197,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       color: Colors.transparent,
       child: ConnectionPage(
         hideRemoteIdInput: hideRemoteIdInput,
-        onOpenSettings: hideRemoteIdInput ? DesktopTabPage.onAddSetting : null,
+        onOpenSettings: hideRemoteIdInput && !gFFI.userModel.isAgentOnly
+            ? DesktopTabPage.onAddSetting
+            : null,
       ),
     );
   }
@@ -220,6 +218,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
   Future<void> _showInitialUserExperienceModeDialogIfNeeded() async {
     if (!mounted || _initialModeDialogOpen) return;
+    if (gFFI.userModel.isAgentOnly) return;
 
     final promptCompleted =
         bind.mainGetLocalOption(key: kLocalOptionUserExperiencePromptCompleted);
@@ -241,7 +240,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         await bind.mainSetLocalOption(
             key: kLocalOptionUserExperienceMode, value: initialMode);
       }
-      if (!mounted) return;
+      if (!mounted || gFFI.userModel.isAgentOnly) return;
       _userExperienceMode.value = initialMode;
 
       final selectedMode = await showDialog<String>(
@@ -250,6 +249,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         barrierColor: Colors.black.withValues(alpha: 0.45),
         builder: (_) => _UserExperienceModeDialog(initialMode: initialMode),
       );
+      if (!mounted || gFFI.userModel.isAgentOnly) return;
       if (selectedMode == _kUserExperienceModePromptDeferred) {
         if (mounted) {
           _userExperienceMode.value = initialMode;
@@ -415,9 +415,21 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget _buildVersionLabel(BuildContext context) {
-    return const Padding(
-      padding: EdgeInsets.only(left: 20, right: 16, top: 4, bottom: 0),
-      child: _VersionLabelWithRefresh(),
+    final showPowered = bind.isCustomClient() &&
+        bind.mainGetBuildinOption(key: 'hide-powered-by-me') != 'Y';
+    return Padding(
+      padding: const EdgeInsets.only(left: 20, right: 16, top: 4, bottom: 0),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          if (showPowered) ...[
+            Flexible(child: loadPowered(context, marginTop: 0)),
+            const SizedBox(width: 8),
+          ],
+          const _VersionLabelWithRefresh(),
+        ],
+      ),
     );
   }
 
@@ -816,6 +828,28 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       child: Column(
         children: [
           Obx(() {
+            final message = gFFI.userModel.authenticationError.value;
+            if (message.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Column(
+                children: [
+                  Text(message,
+                      style: TextStyle(
+                          fontSize: 12,
+                          color: Theme.of(context).colorScheme.error)),
+                  if (gFFI.userModel.isLogin)
+                    TextButton(
+                      onPressed: () => loginDialog(),
+                      child: const Text('다시 로그인'),
+                    ),
+                ],
+              ),
+            );
+          }),
+          Obx(() {
             final isLoggedIn = gFFI.userModel.userName.value.isNotEmpty;
             final List<Color> gradientColors = isLoggedIn
                 ? [
@@ -921,28 +955,104 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
-  Widget buildHelpCards(String updateUrl) {
-    // MDesk 업데이트 체크 - 새 버전이 있으면 표시
-    if (updateUrl.isNotEmpty && !isCardClosed) {
-      final latestVersion = stateGlobal.latestVersion.value;
-      final appName = bind.mainGetAppNameSync();
+  Widget buildUpdateNotice(String updateUrl) {
+    if (bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y') {
+      return const SizedBox.shrink();
+    }
+    final hasDownloadUpdate = updateUrl.isNotEmpty && !isCardClosed;
+    final needsInstalledUpgrade = !hasDownloadUpdate &&
+        systemError.isEmpty &&
+        isWindows &&
+        !bind.isDisableInstallation() &&
+        bind.mainIsInstalled() &&
+        bind.mainIsInstalledLowerVersion();
+    if (!hasDownloadUpdate && !needsInstalledUpgrade) {
+      return const SizedBox.shrink();
+    }
+    final latestVersion = stateGlobal.latestVersion.value;
+    final appName = bind.mainGetAppNameSync();
+    final title = hasDownloadUpdate ? '새 버전 알림' : '업그레이드 안내';
+    final detail = hasDownloadUpdate
+        ? 'v$latestVersion'
+        : translate('Your installation is lower version.');
 
-      return FutureBuilder<String>(
-        future: bind.mainGetVersion(),
-        builder: (context, snapshot) {
-          final currentVersion = snapshot.hasData ? snapshot.data! : '...';
-          return buildInstallCard(
-              "새 버전 알림",
-              "$appName $latestVersion 버전이 출시되었습니다.\n현재 버전: $currentVersion",
-              "다운로드", () async {
-            if (isWindows) {
-              handleDirectDownloadUpdate(updateUrl);
-            } else {
-              await launchUrl(Uri.parse(updateUrl));
-            }
-          }, closeButton: true);
-        },
-      );
+    return Container(
+      margin: const EdgeInsets.fromLTRB(20, 6, 16, 0),
+      padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(6),
+        gradient: const LinearGradient(
+          colors: [Color(0xFF2473A8), Color(0xFF3791E6)],
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Tooltip(
+              message: hasDownloadUpdate
+                  ? '$appName $latestVersion 버전이 출시되었습니다.'
+                  : detail,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Text(
+                    detail,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: hasDownloadUpdate ? '다운로드' : translate('Click to upgrade'),
+            icon: Icon(
+              hasDownloadUpdate ? Icons.download : Icons.system_update_alt,
+              color: Colors.white,
+              size: 18,
+            ),
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+            onPressed: () async {
+              if (needsInstalledUpgrade) {
+                await rustDeskWinManager.closeAllSubWindows();
+                bind.mainUpdateMe();
+              } else if (isWindows) {
+                handleDirectDownloadUpdate(updateUrl);
+              } else {
+                await launchUrl(Uri.parse(updateUrl));
+              }
+            },
+          ),
+          if (hasDownloadUpdate)
+            IconButton(
+              tooltip: translate('Close'),
+              icon: const Icon(Icons.close, color: Colors.white, size: 16),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+              onPressed: () => setState(() => isCardClosed = true),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget buildHelpCards(String updateUrl) {
+    // 업데이트는 버전 표시 아래의 작은 알림으로 안내한다.
+    if (updateUrl.isNotEmpty && !isCardClosed) {
+      return const SizedBox.shrink();
     }
     if (systemError.isNotEmpty) {
       return buildInstallCard("", systemError, "", () {});
@@ -957,12 +1067,8 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           bind.mainGotoInstall();
         });
       } else if (bind.mainIsInstalledLowerVersion()) {
-        return buildInstallCard(
-            "Status", "Your installation is lower version.", "Click to upgrade",
-            () async {
-          await rustDeskWinManager.closeAllSubWindows();
-          bind.mainUpdateMe();
-        });
+        // 설치 버전 업그레이드도 상단의 작은 알림으로 안내한다.
+        return const SizedBox.shrink();
       }
     } else if (isMacOS) {
       final isOutgoingOnly = bind.isOutgoingOnly();
@@ -1511,11 +1617,30 @@ class _UserExperienceModeDialog extends StatefulWidget {
 
 class _UserExperienceModeDialogState extends State<_UserExperienceModeDialog> {
   late String _selectedMode;
+  StreamSubscription? _membershipSubscription;
 
   @override
   void initState() {
     super.initState();
     _selectedMode = normalizeUserExperienceMode(widget.initialMode);
+    _membershipSubscription = gFFI.userModel.membershipLevel
+        .listen((_) => _dismissForAgentOnly());
+    _dismissForAgentOnly();
+  }
+
+  void _dismissForAgentOnly() {
+    if (!gFFI.userModel.isAgentOnly) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.of(context).pop(kUserExperienceModeAgent);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _membershipSubscription?.cancel();
+    super.dispose();
   }
 
   @override
@@ -1868,7 +1993,7 @@ class _UserExperienceModeDialogState extends State<_UserExperienceModeDialog> {
 }
 
 void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
-  final pw = await bind.mainGetPermanentPassword();
+  const pw = '';
   final p0 = TextEditingController(text: pw);
   final p1 = TextEditingController(text: pw);
   var errMsg0 = "";
@@ -1884,7 +2009,7 @@ void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
   final maxLength = bind.mainMaxEncryptLen();
 
   gFFI.dialogManager.show((setState, close, context) {
-    submit() {
+    submit() async {
       setState(() {
         errMsg0 = "";
         errMsg1 = "";
@@ -1907,7 +2032,10 @@ void setPasswordDialog({VoidCallback? notEmptyCallback}) async {
         });
         return;
       }
-      bind.mainSetPermanentPassword(password: pass);
+      if (!await gFFI.serverModel.setPermanentPassword(pass)) {
+        setState(() => errMsg0 = '암호 저장 결과를 확인하지 못했습니다. MDesk 서비스를 확인해 주세요.');
+        return;
+      }
       if (pass.isNotEmpty) {
         notEmptyCallback?.call();
       }

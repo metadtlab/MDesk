@@ -20,6 +20,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/platform_channel.dart';
 import 'package:flutter_hbb/utils/update_grace_period.dart';
+import 'package:flutter_hbb/utils/mdesk_update_checker.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
@@ -1202,22 +1203,28 @@ void msgBox(SessionID sessionId, String type, String title, String text,
           dialogManager.dismissAll();
         }));
   }
-  if (reconnect != null &&
-      title == "Connection Error" &&
-      reconnectTimeout != null) {
+  if (reconnect != null && title == "Connection Error") {
     // `enabled` is used to disable the dialog button once the button is clicked.
     final enabled = true.obs;
-    final button = Obx(() => _CountDownButton(
-          text: 'Reconnect',
-          second: reconnectTimeout,
-          onPressed: enabled.isTrue
-              ? () {
-                  // Disable the button
-                  enabled.value = false;
-                  reconnect(dialogManager, sessionId, false);
-                }
-              : null,
-        ));
+    final button = Obx(() => reconnectTimeout == null
+        ? dialogButton('Reconnect',
+            onPressed: enabled.isTrue
+                ? () {
+                    enabled.value = false;
+                    reconnect(dialogManager, sessionId, false);
+                  }
+                : null)
+        : _CountDownButton(
+            text: 'Reconnect',
+            second: reconnectTimeout,
+            onPressed: enabled.isTrue
+                ? () {
+                    // Disable the button
+                    enabled.value = false;
+                    reconnect(dialogManager, sessionId, false);
+                  }
+                : null,
+          ));
     buttons.insert(0, button);
   }
   if (link.isNotEmpty) {
@@ -2400,8 +2407,8 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
       final password = uri.path.substring("/".length);
       if (password.isNotEmpty) {
         Timer(Duration(seconds: 1), () async {
-          await bind.mainSetPermanentPassword(password: password);
-          showToast(translate('Successful'));
+          final saved = await gFFI.serverModel.setPermanentPassword(password);
+          showToast(translate(saved ? 'Successful' : 'Failed'));
         });
       }
     }
@@ -2474,6 +2481,12 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
   return null;
 }
 
+Future<bool> ensureRemoteMembership() async {
+  if (await gFFI.userModel.ensureRemoteMembership()) return true;
+  showToast('요금제가 설정되지 않았습니다. 관리자에게 요금제 설정을 요청해주세요.');
+  return false;
+}
+
 connectMainDesktop(String id,
     {required bool isFileTransfer,
     required bool isViewCamera,
@@ -2532,6 +2545,8 @@ connect(BuildContext context, String id,
     String? connToken,
     bool? isSharedPassword}) async {
   if (id == '') return;
+
+  if (!isDesktop && !await ensureRemoteMembership()) return;
 
   if (isDesktop && desktopType == DesktopType.main && gFFI.userModel.isLogin) {
     if (!await gFFI.userModel.checkLoginSession()) return;
@@ -3635,7 +3650,7 @@ Color? disabledTextColor(BuildContext context, bool enabled) {
       : Theme.of(context).textTheme.titleLarge?.color?.withOpacity(0.6);
 }
 
-Widget loadPowered(BuildContext context) {
+Widget loadPowered(BuildContext context, {double marginTop = 6}) {
   if (bind.mainGetBuildinOption(key: "hide-powered-by-me") == 'Y') {
     return SizedBox.shrink();
   }
@@ -3656,7 +3671,7 @@ Widget loadPowered(BuildContext context) {
                 ?.copyWith(fontSize: 9, decoration: TextDecoration.underline),
           )),
     ),
-  ).marginOnly(top: 6);
+  ).marginOnly(top: marginTop);
 }
 
 // max 300 x 60
@@ -3956,13 +3971,15 @@ Future<void> loadFavPeers() async {
 
 void checkUpdate() {
   if (!isWeb) {
-    // MDesk 자체 버전 체크 API 사용
-    Timer(const Duration(seconds: 3), () async {
-      await checkMDeskUpdate();
-    });
+    _mdeskUpdateChecker.start();
   }
 }
 
+final _mdeskUpdateChecker = MDeskUpdateChecker(
+  check: _checkMDeskUpdate,
+  restoreSchedule: _restoreMDeskUpdateSchedule,
+);
+const _mdeskDownloadUrl = 'https://admin.787.kr/executables/MDesk-install.exe';
 const _kMDeskUpdateVersion = 'mdesk_update_grace_version';
 const _kMDeskUpdateReleasedAt = 'mdesk_update_released_at';
 const _kMDeskUpdateDeadline = 'mdesk_update_deadline';
@@ -3977,6 +3994,7 @@ DateTime? _dateTimeFromEpochOption(String key) {
 
 Future<DateTime> _saveMDeskUpdateSchedule(
   String latestVersion,
+  String currentVersion,
   DateTime? serverReleasedAt,
 ) async {
   final savedVersion = bind.mainGetLocalOption(key: _kMDeskUpdateVersion);
@@ -3985,7 +4003,15 @@ Future<DateTime> _saveMDeskUpdateSchedule(
   final releasedAt = serverReleasedAt ??
       (savedVersion == latestVersion ? savedReleasedAt : null) ??
       DateTime.now();
-  final deadline = calculateMDeskAutomaticUpdateAt(releasedAt);
+  final deadline = resolveMDeskAutomaticUpdateAt(
+    releasedAt,
+    pendingDeadline: _isNewerVersion(savedVersion, currentVersion)
+        ? _dateTimeFromEpochOption(_kMDeskUpdateDeadline) ??
+            (savedReleasedAt == null
+                ? null
+                : calculateMDeskAutomaticUpdateAt(savedReleasedAt))
+        : null,
+  );
 
   await bind.mainSetLocalOption(
     key: _kMDeskUpdateVersion,
@@ -4002,6 +4028,28 @@ Future<DateTime> _saveMDeskUpdateSchedule(
   return deadline;
 }
 
+Future<void> _restoreMDeskUpdateSchedule() async {
+  try {
+    final currentVersion = await bind.mainGetVersion();
+    final savedVersion = bind.mainGetLocalOption(key: _kMDeskUpdateVersion);
+    final deadline = _dateTimeFromEpochOption(_kMDeskUpdateDeadline);
+    if (deadline == null || !_isNewerVersion(savedVersion, currentVersion)) {
+      return;
+    }
+    stateGlobal.updateUrl.value = _mdeskDownloadUrl;
+    stateGlobal.latestVersion.value = savedVersion;
+    _scheduleMDeskAutomaticUpdate(
+      deadline,
+      _mdeskDownloadUrl,
+      savedVersion,
+      currentVersion,
+    );
+    debugPrint('MDesk Update Check: Restored saved update deadline $deadline');
+  } catch (e) {
+    debugPrint('MDesk Update Check: Could not restore schedule: $e');
+  }
+}
+
 Future<void> _clearMDeskUpdateSchedule() async {
   _mdeskAutomaticUpdateTimer?.cancel();
   _mdeskAutomaticUpdateTimer = null;
@@ -4011,11 +4059,11 @@ Future<void> _clearMDeskUpdateSchedule() async {
   await bind.mainSetLocalOption(key: _kMDeskUpdateDeadline, value: '');
 }
 
-void _startMDeskAutomaticUpdate(
+Future<void> _startMDeskAutomaticUpdate(
   String downloadUrl,
   String latestVersion,
   String currentVersion,
-) {
+) async {
   if (_mdeskAutomaticUpdateStarted || downloadUrl.isEmpty) return;
   _mdeskAutomaticUpdateStarted = true;
   stateGlobal.forceUpdate.value = true;
@@ -4025,10 +4073,19 @@ void _startMDeskAutomaticUpdate(
   debugPrint(
       'MDesk Update Check: Grace period expired. Starting automatic update.');
 
-  if (isWindows) {
-    handleDirectDownloadUpdate(downloadUrl, allowCancel: false);
-  } else {
-    launchUrl(Uri.parse(downloadUrl));
+  try {
+    if (isWindows) {
+      final downloaded =
+          await handleDirectDownloadUpdate(downloadUrl, allowCancel: false);
+      if (!downloaded) _mdeskAutomaticUpdateStarted = false;
+    } else {
+      if (!await launchUrl(Uri.parse(downloadUrl))) {
+        _mdeskAutomaticUpdateStarted = false;
+      }
+    }
+  } catch (e) {
+    _mdeskAutomaticUpdateStarted = false;
+    debugPrint('MDesk Update Check: Automatic update failed: $e');
   }
 }
 
@@ -4063,14 +4120,17 @@ void _scheduleMDeskAutomaticUpdate(
 
 /// MDesk 버전 체크 - admin.787.kr API 사용
 /// 반환: 새 버전 있음 `true`, 이미 최신 `false`, 실패·응답 오류 `null`
-Future<bool?> checkMDeskUpdate() async {
+Future<bool?> checkMDeskUpdate() => _mdeskUpdateChecker.checkNow();
+
+Future<bool?> _checkMDeskUpdate() async {
   try {
     final currentVersion = await bind.mainGetVersion();
     debugPrint('MDesk Update Check: Current version = $currentVersion');
 
     final uri = Uri.parse('https://admin.787.kr/api/version/latest');
-    final response =
-        await http.HttpService().sendRequest(uri, http.HttpMethod.get);
+    final response = await http.HttpService()
+        .sendRequest(uri, http.HttpMethod.get)
+        .timeout(const Duration(seconds: 25));
 
     if (response.statusCode == 200) {
       final jsonData = jsonDecode(response.body);
@@ -4078,6 +4138,10 @@ Future<bool?> checkMDeskUpdate() async {
       if (jsonData['code'] == 1 && jsonData['data'] != null) {
         final data = jsonData['data'];
         final latestVersion = data['file_version'] as String? ?? '';
+        if (!RegExp(r'^\d+\.\d+\.\d+(\.\d+)?$').hasMatch(latestVersion)) {
+          debugPrint('MDesk Update Check: Invalid version response');
+          return null;
+        }
         final releasedAt = DateTime.tryParse(
           data['released_at'] as String? ?? '',
         )?.toLocal();
@@ -4087,8 +4151,7 @@ Future<bool?> checkMDeskUpdate() async {
         if (latestVersion.isNotEmpty &&
             _isNewerVersion(latestVersion, currentVersion)) {
           // 새 버전이 있으면 업데이트 URL 설정 (항상 고정 URL 사용)
-          final downloadUrl =
-              'https://admin.787.kr/executables/MDesk-install.exe';
+          const downloadUrl = _mdeskDownloadUrl;
           stateGlobal.updateUrl.value = downloadUrl;
           stateGlobal.latestVersion.value = latestVersion;
           debugPrint(
@@ -4097,6 +4160,7 @@ Future<bool?> checkMDeskUpdate() async {
 
           final automaticUpdateAt = await _saveMDeskUpdateSchedule(
             latestVersion,
+            currentVersion,
             releasedAt,
           );
           _scheduleMDeskAutomaticUpdate(

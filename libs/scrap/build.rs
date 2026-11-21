@@ -269,7 +269,14 @@ fn main() {
     env::remove_var("CARGO_CFG_TARGET_FEATURE");
     env::set_var("CARGO_CFG_TARGET_FEATURE", "crt-static");
 
-    find_package("libyuv");
+    let includes = find_package("libyuv");
+    if target_os == "windows" && env::var_os("CARGO_FEATURE_VRAM").is_some() {
+        let source = "src/common/nvenc_av1.cpp";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new().cpp(true).includes(includes).file(source).compile("scrap_nvenc_av1");
+        println!("cargo:rustc-link-lib=d3d11");
+        println!("cargo:rustc-link-lib=dxgi");
+    }
     gen_vcpkg_package("libvpx", "vpx_ffi.h", "vpx_ffi.rs", "^[vV].*");
     gen_vcpkg_package("aom", "aom_ffi.h", "aom_ffi.rs", "^(aom|AOM|OBU|AV1).*");
     gen_vcpkg_package("libyuv", "yuv_ffi.h", "yuv_ffi.rs", ".*");

@@ -237,6 +237,11 @@ impl Recorder {
             bail!("check failed");
         }
         let format = CodecFormat::from(frame);
+        // An in-flight LAN frame can arrive after recording was requested,
+        // before the host switches to the negotiated recordable codec.
+        if matches!(format, CodecFormat::PyroWave | CodecFormat::DesktopRegions) {
+            return Ok(());
+        }
         if format == CodecFormat::Unknown {
             bail!("unsupported frame type");
         }

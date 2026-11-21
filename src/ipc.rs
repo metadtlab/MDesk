@@ -375,6 +375,11 @@ pub enum Data {
 #[tokio::main(flavor = "current_thread")]
 pub async fn start(postfix: &str) -> ResultType<()> {
     let mut incoming = new_listener(postfix).await?;
+    // Only the process that actually owns the host endpoint may migrate. A
+    // second (updated) process must not rewrite an older running host's data.
+    if postfix.is_empty() {
+        tokio::spawn(crate::host_credentials::migrate_on_host_start());
+    }
     loop {
         if let Some(result) = incoming.next().await {
             match result {
@@ -737,6 +742,11 @@ async fn handle(data: Data, stream: &mut Connection) {
                     value = Some(password::temporary_password());
                 } else if name == "permanent-password" {
                     value = Some(Config::get_permanent_password());
+                } else if name == "credential-storage-version" {
+                    value = Some("1".into());
+                } else if name == "credential-persisted-salt" {
+                    let salt = Config::get_salt();
+                    value = Config::has_persisted_salt(&salt).then_some(salt);
                 } else if name == "salt" {
                     value = Some(Config::get_salt());
                 } else if name == "rendezvous_server" {
@@ -772,6 +782,15 @@ async fn handle(data: Data, stream: &mut Connection) {
                 allow_err!(stream.send(&Data::Config((name, value))).await);
             }
             Some(value) => {
+                if name == "permanent-password-checked" {
+                    let result = tokio::task::spawn_blocking(move || Config::try_set_permanent_password(&value)).await;
+                    let reply = match result {
+                        Ok(Ok(())) => String::new(),
+                        _ => "Password could not be saved; existing password retained".to_owned(),
+                    };
+                    allow_err!(stream.send(&Data::Config((name, Some(reply)))).await);
+                    return;
+                }
                 if name == "id" {
                     Config::set_key_confirmed(false);
                     Config::set_id(&value);
@@ -1015,6 +1034,17 @@ pub async fn connect(ms_timeout: u64, postfix: &str) -> ResultType<ConnectionTmp
     let stream = connect_with_path(ms_timeout, &path).await?;
     #[cfg(windows)]
     ipc_auth::validate_windows_ipc_server(&stream, postfix)?;
+    Ok(stream)
+}
+
+/// Read the installed host identity before Mini pauses its service. Mini's own
+/// IPC uses a separate namespace; this explicit connection validates against SCM.
+#[cfg(windows)]
+pub async fn connect_installed_for_mini(ms_timeout: u64) -> ResultType<ConnectionTmpl<ConnClient>> {
+    if !crate::common::is_mdeskmini_process() { bail!("Mini handover only"); }
+    let path = format!("\\\\.\\pipe\\{}\\query", crate::get_app_name());
+    let stream = connect_with_path(ms_timeout, &path).await?;
+    ipc_auth::validate_installed_service_server(&stream)?;
     Ok(stream)
 }
 
@@ -1301,7 +1331,7 @@ pub async fn get_config(name: &str) -> ResultType<Option<String>> {
     get_config_async(name, 1_000).await
 }
 
-async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
+pub(crate) async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<String>> {
     let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::Config((name.to_owned(), None))).await?;
     if let Some(Data::Config((name2, value))) = c.next_timeout(ms_timeout).await? {
@@ -1340,7 +1370,6 @@ pub fn update_temporary_password() -> ResultType<()> {
 
 pub fn get_permanent_password() -> String {
     if let Ok(Some(v)) = get_config("permanent-password") {
-        Config::set_permanent_password(&v);
         v
     } else {
         Config::get_permanent_password()
@@ -1353,9 +1382,22 @@ pub fn get_fingerprint() -> String {
         .unwrap_or_default()
 }
 
-pub fn set_permanent_password(v: String) -> ResultType<()> {
-    Config::set_permanent_password(&v);
-    set_config("permanent-password", v)
+#[tokio::main(flavor = "current_thread")]
+pub async fn set_permanent_password(v: String) -> ResultType<()> {
+    let mut connection = match connect(1000, "").await {
+        Ok(v) => v,
+        Err(_) if !crate::platform::is_installed() => return Config::try_set_permanent_password(&v),
+        Err(err) => return Err(err),
+    };
+    if get_config_async("credential-storage-version", 1000).await?.as_deref() != Some("1") {
+        hbb_common::bail!("Restart the updated MDesk service before changing passwords");
+    }
+    let key = "permanent-password-checked".to_owned();
+    connection.send(&Data::Config((key.clone(), Some(v)))).await?;
+    match connection.next_timeout(15_000).await? {
+        Some(Data::Config((name, Some(error)))) if name == key && error.is_empty() => Ok(()),
+        _ => hbb_common::bail!("Password update was not acknowledged; existing credentials retained on write failure"),
+    }
 }
 
 #[cfg(feature = "flutter")]
@@ -1615,11 +1657,31 @@ pub fn close_all_instances() -> ResultType<bool> {
 }
 
 #[cfg(windows)]
-#[tokio::main(flavor = "current_thread")]
-pub async fn connect_to_user_session(usid: Option<u32>) -> ResultType<()> {
+pub const WINDOWS_SESSION_SWITCH_FAILED: &str =
+    "Windows session switch failed. Please check the MDesk service on the remote computer.";
+
+#[cfg(windows)]
+pub async fn connect_to_user_session(usid: u32) -> ResultType<()> {
     let mut stream = crate::ipc::connect_service(1000).await?;
-    timeout(1000, stream.send(&crate::ipc::Data::UserSid(usid))).await??;
-    Ok(())
+    request_user_session(&mut stream, usid, 1000).await
+}
+
+#[cfg(windows)]
+async fn request_user_session<T>(
+    stream: &mut ConnectionTmpl<T>,
+    usid: u32,
+    ms_timeout: u64,
+) -> ResultType<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    timeout(ms_timeout, stream.send(&Data::UserSid(Some(usid)))).await??;
+    // A successful pipe write does not mean that the protected service accepted
+    // the request. Wait for its acknowledgement before closing the peer session.
+    match stream.next_timeout(ms_timeout).await? {
+        Some(Data::UserSid(Some(accepted))) if accepted == usid => Ok(()),
+        _ => bail!("Windows service did not accept the requested session"),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -1843,6 +1905,85 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn user_session_failure_does_not_trigger_client_retry() {
+        for retry_for_relay in [false, true] {
+            assert!(!crate::client::check_if_retry(
+                "error",
+                "Connection Error",
+                WINDOWS_SESSION_SWITCH_FAILED,
+                retry_for_relay,
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn user_session_requires_matching_service_acknowledgement() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (response, accepted) in [
+                (Data::UserSid(Some(7)), true),
+                (Data::UserSid(None), false),
+                (Data::UserSid(Some(8)), false),
+                (Data::SAS, false),
+            ] {
+                let (a, b) = tokio::io::duplex(4096);
+                let mut client = ConnectionTmpl::new(a);
+                let mut service = ConnectionTmpl::new(b);
+                let (result, ()) = tokio::join!(
+                    request_user_session(&mut client, 7, 1000),
+                    async {
+                        assert!(matches!(
+                            service.next_timeout(1000).await.unwrap(),
+                            Some(Data::UserSid(Some(7)))
+                        ));
+                        service.send(&response).await.unwrap();
+                    }
+                );
+                assert_eq!(result.is_ok(), accepted);
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn user_session_pipe_write_without_acknowledgement_is_not_success() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (a, b) = tokio::io::duplex(4096);
+            let mut client = ConnectionTmpl::new(a);
+            let mut service = ConnectionTmpl::new(b);
+            let (result, ()) = tokio::join!(
+                request_user_session(&mut client, 7, 1000),
+                async move {
+                    service.next_timeout(1000).await.unwrap();
+                    // A rejected protected pipe or an old service may disconnect
+                    // after reading the request, without accepting a handoff.
+                    drop(service);
+                }
+            );
+            assert!(result.is_err());
+
+            let (a, b) = tokio::io::duplex(4096);
+            let mut client = ConnectionTmpl::new(a);
+            let mut service = ConnectionTmpl::new(b);
+            // A successful write with a silent service must time out as well.
+            assert!(request_user_session(&mut client, 7, 10).await.is_err());
+            assert!(matches!(
+                service.next_timeout(1000).await.unwrap(),
+                Some(Data::UserSid(Some(7)))
+            ));
+        });
+    }
 
     #[test]
     fn portable_ipc_tokens_are_random_and_reject_wrong_lengths() {

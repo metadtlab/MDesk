@@ -45,6 +45,7 @@ import '../common.dart';
 import '../utils/image.dart' as img;
 import '../common/widgets/dialog.dart';
 import 'input_model.dart';
+import 'connection_retry.dart';
 import 'platform_model.dart';
 import 'package:flutter_hbb/utils/scale.dart';
 
@@ -120,7 +121,7 @@ class FfiModel with ChangeNotifier {
   bool _touchMode = false;
   late VirtualMouseMode virtualMouseMode;
   Timer? _timer;
-  var _reconnects = 1;
+  final _connectionRetry = ConnectionRetry();
   bool _viewOnly = false;
   bool _showMyCursor = false;
   WeakReference<FFI> parent;
@@ -239,6 +240,7 @@ class FfiModel with ChangeNotifier {
     _inputBlocked = false;
     _timer?.cancel();
     _timer = null;
+    _connectionRetry.reset();
     autoDisconnectStatusKnown.value = false;
     autoDisconnectEnabled.value = false;
     autoDisconnectRemainingSeconds.value = -1;
@@ -905,6 +907,7 @@ class FfiModel with ChangeNotifier {
 
   handleMultipleWindowsSession(
       Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+    _timer?.cancel();
     if (parent.target == null) return;
     final dialogManager = parent.target!.dialogManager;
     final sessions = evt['windows_sessions'];
@@ -918,6 +921,7 @@ class FfiModel with ChangeNotifier {
 
   /// Handle the message box event based on [evt] and [id].
   handleMsgBox(Map<String, dynamic> evt, SessionID sessionId, String peerId) {
+    _timer?.cancel();
     if (parent.target == null) return;
     final dialogManager = parent.target!.dialogManager;
     final type = evt['type'];
@@ -964,7 +968,7 @@ class FfiModel with ChangeNotifier {
           onCancel: closeConnection);
       // 2.5초 후 릴레이 연결 시도
       Future.delayed(const Duration(milliseconds: 2500), () {
-        reconnect(dialogManager, sessionId, true); // forceRelay: true
+        reconnect(dialogManager, sessionId, true, automatic: true);
       });
     } else if (text == kMsgboxTextWaitingForImage) {
       showConnectedWaitingForImage(dialogManager, sessionId, type, title, text);
@@ -1013,6 +1017,8 @@ class FfiModel with ChangeNotifier {
   showMsgBox(SessionID sessionId, String type, String title, String text,
       String link, bool hasRetry, OverlayDialogManager dialogManager,
       {bool? hasCancel}) async {
+    _timer?.cancel();
+    final retryDelay = hasRetry ? _connectionRetry.nextDelay() : null;
     final showNoteEdit = parent.target != null &&
         shouldShowEndOfConnectionNote(parent.target, false) &&
         (title == "Connection Error" || type == "restarting") &&
@@ -1025,21 +1031,20 @@ class FfiModel with ChangeNotifier {
       msgBox(sessionId, type, title, text, link, dialogManager,
           hasCancel: hasCancel,
           reconnect: hasRetry ? reconnect : null,
-          reconnectTimeout: hasRetry ? _reconnects : null);
+          reconnectTimeout: retryDelay?.inSeconds);
     }
     _timer?.cancel();
-    if (hasRetry) {
-      _timer = Timer(Duration(seconds: _reconnects), () {
-        reconnect(dialogManager, sessionId, false);
+    if (retryDelay != null) {
+      _timer = Timer(retryDelay, () {
+        reconnect(dialogManager, sessionId, false, automatic: true);
       });
-      _reconnects *= 2;
-    } else {
-      _reconnects = 1;
     }
   }
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
-      bool forceRelay) {
+      bool forceRelay, {bool automatic = false}) {
+    _timer?.cancel();
+    if (!automatic) _connectionRetry.reset();
     bind.sessionReconnect(sessionId: sessionId, forceRelay: forceRelay);
     clearPermissions();
     dialogManager.dismissAll();
@@ -1129,17 +1134,62 @@ class FfiModel with ChangeNotifier {
   }
 
   void showPrivacyFailedDialog(
-      SessionID sessionId,
-      String type,
-      String title,
-      String text,
-      String link,
-      bool hasRetry,
-      OverlayDialogManager dialogManager) {
+    SessionID sessionId,
+    String type,
+    String title,
+    String text,
+    String link,
+    bool hasRetry,
+    OverlayDialogManager dialogManager,
+  ) {
     // There are display changes on the remote side,
     // which will cause some messages to refresh the canvas and dismiss dialogs.
     // So we add a delay here to ensure the dialog is displayed.
     Future.delayed(Duration(milliseconds: 3000), () {
+      final ffi = parent.target;
+      if (ffi == null || ffi.id.isEmpty) return;
+      if (text == 'Please install plugins' ||
+          text == 'Failed to install driver.') {
+        final isDriver = text == 'Failed to install driver.';
+        final impls =
+            _pi.platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl]
+                as List<dynamic>?;
+        // Older peers use the magnifier key. Newer peers advertise the
+        // capture-exclusion implementation under the same Mode 1 label.
+        var implKey = isDriver
+            ? 'privacy_mode_impl_virtual_display'
+            : 'privacy_mode_impl_mag';
+        if (!isDriver && impls != null) {
+          for (final impl in impls) {
+            if (impl is List &&
+                impl.isNotEmpty &&
+                impl[0] == 'privacy_mode_impl_exclude_from_capture') {
+              implKey = impl[0] as String;
+              break;
+            }
+          }
+        }
+        showPrivacyModeSetupDialog(
+          dialogManager,
+          isDriver: isDriver,
+          onRetry: () {
+            if (ffi.id.isEmpty || ffi.ffiModel.viewOnly) return;
+            if (impls == null) {
+              bind.sessionToggleOption(
+                sessionId: sessionId,
+                value: 'privacy-mode',
+              );
+            } else {
+              bind.sessionTogglePrivacyMode(
+                sessionId: sessionId,
+                implKey: implKey,
+                on: true,
+              );
+            }
+          },
+        );
+        return;
+      }
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     });
   }
@@ -1336,8 +1386,10 @@ class FfiModel with ChangeNotifier {
       virtualMouseMode.loadOptions();
     }
     if (connType == ConnType.fileTransfer) {
+      if (!isCache) _connectionRetry.reset();
       parent.target?.fileModel.onReady();
     } else if (connType == ConnType.terminal) {
+      if (!isCache) _connectionRetry.reset();
       // Call onReady on all registered terminal models
       final models = parent.target?._terminalModels.values ?? [];
       for (final model in models) {
@@ -1357,7 +1409,6 @@ class FfiModel with ChangeNotifier {
         updateCurDisplay(sessionId);
       }
       if (displays.isNotEmpty) {
-        _reconnects = 1;
         waitForFirstImage.value = true;
         isRefreshing = false;
       }
@@ -3823,6 +3874,8 @@ class FFI {
       clearWaitingForImage(dialogManager, sessionId);
     }
     if (ffiModel.waitForFirstImage.value == true) {
+      ffiModel._connectionRetry.reset();
+      ffiModel._timer?.cancel();
       ffiModel.waitForFirstImage.value = false;
       dialogManager.dismissAll();
       await canvasModel.updateViewStyle();

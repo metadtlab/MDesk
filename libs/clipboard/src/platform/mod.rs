@@ -1,6 +1,8 @@
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
+pub(crate) mod windows_source;
+#[cfg(target_os = "windows")]
 pub fn create_cliprdr_context(
     enable_files: bool,
     enable_others: bool,

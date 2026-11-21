@@ -6,6 +6,68 @@ import re
 import sys
 import os
 from datetime import datetime
+from pathlib import Path
+
+
+# Independent consumers of the local MDesk crate have their own lockfiles.
+# Only synchronize our path packages; never re-resolve third-party dependencies.
+LOCAL_LOCK_PACKAGES = {
+    'Cargo.lock': ('MDesk', 'rustdesk-portable-packer'),
+    'MDeskMini/Cargo.lock': ('MDesk',),
+    'RustCLI/Cargo.lock': ('MDesk',),
+    'libs/portable/Cargo.lock': ('rustdesk-portable-packer',),
+}
+
+
+def sync_local_lock_versions(new_version):
+    """Keep local package versions consistent with --locked builds."""
+    pending = []
+    for filename, package_names in LOCAL_LOCK_PACKAGES.items():
+        path = Path(filename)
+        if not path.exists():
+            if filename == 'Cargo.lock':
+                raise FileNotFoundError('Cargo.lock is missing')
+            continue
+        # Preserve the Cargo lock format version, line endings, checksums and
+        # every external pin. A version-only release does not need a resolver.
+        with path.open('r', encoding='utf-8', newline='') as stream:
+            original = stream.read()
+        blocks = re.split(r'(?m)(?=^\[\[package\]\][ \t]*\r?$)', original)
+        replacements = {}
+        for index, block in enumerate(blocks):
+            name = re.search(r'(?m)^name = "([^"]+)"\r?$', block)
+            if not name or name.group(1) not in package_names:
+                continue
+            if re.search(r'(?m)^source\s*=', block):
+                continue
+            version = re.search(r'(?m)^version = "([^"]+)"', block)
+            if not version:
+                raise ValueError(f'{filename}: missing version for {name.group(1)}')
+            replacements[name.group(1)] = version.group(1)
+            blocks[index] = re.sub(
+                r'(?m)^(version = ")[^"]+(".*)$',
+                lambda match: match.group(1) + new_version + match.group(2),
+                block, count=1,
+            )
+        missing = set(package_names) - replacements.keys()
+        if missing:
+            raise ValueError(f'{filename}: missing local package {sorted(missing)}')
+        updated = ''.join(blocks)
+        for name, previous_version in replacements.items():
+            # Cargo may qualify a local dependency when several versions exist.
+            # Source-qualified registry/Git entries must remain untouched.
+            updated = re.sub(
+                r'(?m)^(\s*")' + re.escape(name + ' ' + previous_version)
+                + r'("[ \t]*,?[ \t]*\r?$)',
+                lambda match: match.group(1) + name + ' ' + new_version
+                + match.group(2), updated,
+            )
+        if updated != original:
+            pending.append((path, updated))
+    for path, updated in pending:
+        with path.open('w', encoding='utf-8', newline='') as stream:
+            stream.write(updated)
+        print(f'  [OK] {path.as_posix()} (local package versions)')
 
 def get_current_version():
     """현재 버전 읽기"""
@@ -82,6 +144,13 @@ def update_version(new_version, build_num):
         print(f'  [ERROR] libs/portable/Cargo.toml: {e}')
         return False
 
+    # 5. Keep all local package lock entries in sync with the new manifests.
+    try:
+        sync_local_lock_versions(new_version)
+    except Exception as e:
+        print(f'  [ERROR] Cargo lockfile version sync: {e}')
+        return False
+
     print()
     print("============================================")
     print("버전 업그레이드 완료!")
@@ -130,6 +199,7 @@ def main():
     print("  - Cargo.toml")
     print("  - flutter/pubspec.yaml")
     print("  - libs/portable/Cargo.toml")
+    print("  - Cargo.lock 및 Mini/RustCLI/portable 잠금 파일의 로컬 패키지 버전")
     print("============================================")
     print()
     

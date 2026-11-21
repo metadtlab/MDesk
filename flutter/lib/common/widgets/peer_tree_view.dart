@@ -10,6 +10,7 @@ import 'package:flutter_hbb/common/widgets/root_overlay_control.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/ab_model.dart';
 import 'package:flutter_hbb/models/account_request_scope.dart';
+import 'package:flutter_hbb/models/account_api_read.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
     as mod_menu;
@@ -35,17 +36,19 @@ class PeerTreeView extends StatefulWidget {
 
 class _PeerTreeViewState extends State<PeerTreeView> {
   final _accountScope = AccountRequestScope();
-  final List<StreamSubscription<String>> _accountSubscriptions = [];
+  final List<StreamSubscription<dynamic>> _accountSubscriptions = [];
 
   bool _acceptsAccountRequest(int generation) =>
       mounted &&
       _accountScope.accepts(generation, gFFI.userModel.userName.value,
-          gFFI.userModel.userPkid.value);
+          gFFI.userModel.userPkid.value,
+          loginRevision: gFFI.userModel.loginRevision.value);
 
   void _onAccountChanged() {
     if (!mounted ||
         !_accountScope.update(gFFI.userModel.userName.value,
-            gFFI.userModel.userPkid.value)) {
+            gFFI.userModel.userPkid.value,
+            loginRevision: gFFI.userModel.loginRevision.value)) {
       return;
     }
     setState(() {
@@ -57,10 +60,12 @@ class _PeerTreeViewState extends State<PeerTreeView> {
       _myDevices = [];
       _myDevicesLoading = false;
       _myDevicesLoaded = false;
+      _myDevicesError = '';
       _lastUserPkid = null;
       _recentSessions = [];
       _recentSessionsLoading = false;
       _recentSessionsLoaded = false;
+      _recentSessionsError = '';
       _peerOnlineStates = {};
       _peerMemoLocal.clear();
       _selectedPeerId = null;
@@ -110,12 +115,14 @@ class _PeerTreeViewState extends State<PeerTreeView> {
   List<Peer> _myDevices = [];
   bool _myDevicesLoading = false;
   bool _myDevicesLoaded = false; // 로드 완료 플래그
+  String _myDevicesError = '';
   String? _lastUserPkid; // 마지막 로드한 userPkid
 
   // API 기반 최근 세션 목록
   List<RecentSession> _recentSessions = [];
   bool _recentSessionsLoading = false;
   bool _recentSessionsLoaded = false;
+  String _recentSessionsError = '';
 
   // 카테고리 공통 온라인 상태 (peerId -> online)
   Map<String, bool> _peerOnlineStates = {};
@@ -124,10 +131,12 @@ class _PeerTreeViewState extends State<PeerTreeView> {
   void initState() {
     super.initState();
     _accountScope.update(
-        gFFI.userModel.userName.value, gFFI.userModel.userPkid.value);
+        gFFI.userModel.userName.value, gFFI.userModel.userPkid.value,
+        loginRevision: gFFI.userModel.loginRevision.value);
     _accountSubscriptions.addAll([
       gFFI.userModel.userName.listen((_) => _onAccountChanged()),
       gFFI.userModel.userPkid.listen((_) => _onAccountChanged()),
+      gFFI.userModel.loginRevision.listen((_) => _onAccountChanged()),
     ]);
     // 나의 관리장치 새로고침 콜백 등록
     refreshMyDevicesCallback = () {
@@ -242,7 +251,8 @@ class _PeerTreeViewState extends State<PeerTreeView> {
     // A normal widget disposal still flushes its draft, but never under a
     // different account/token if logout or login happens during the await.
     if (!_accountScope.accepts(generation, gFFI.userModel.userName.value,
-            gFFI.userModel.userPkid.value) ||
+            gFFI.userModel.userPkid.value,
+            loginRevision: gFFI.userModel.loginRevision.value) ||
         accessToken != bind.mainGetLocalOption(key: 'access_token')) {
       return;
     }
@@ -355,6 +365,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
 
     setState(() {
       _recentSessionsLoading = true;
+      _recentSessionsError = '';
     });
 
     try {
@@ -368,34 +379,34 @@ class _PeerTreeViewState extends State<PeerTreeView> {
           _recentSessions = [];
           _recentSessionsLoading = false;
           _recentSessionsLoaded = false;
+          _recentSessionsError = '계정 정보를 확인한 후 다시 로그인해 주세요.';
         });
         return;
       }
 
-      var response = await recentSessionService.getRecentSessions(
-        apiServer: apiServer,
+      var sessionKept = true;
+      final response = await readAccountApi<RecentSessionResponse>(
         accessToken: accessToken,
-        userId: userId,
-        limit: 5,
+        read: (token) => recentSessionService.getRecentSessions(
+          apiServer: apiServer,
+          accessToken: token,
+          userId: userId,
+          limit: 5,
+        ),
+        isUnauthorized: (response) => response.isUnauthorized,
+        recover: () async {
+          sessionKept = await gFFI.userModel.recoverUnauthorized();
+        },
+        currentAccessToken: () => bind.mainGetLocalOption(key: 'access_token'),
+        isCurrent: () => _acceptsAccountRequest(generation),
       );
       if (!_acceptsAccountRequest(generation)) return;
 
       // 401 응답 처리 (토큰 무효화)
       if (response.isUnauthorized) {
         debugPrint('PeerTreeView: 401 Unauthorized on recent sessions');
-        final sessionKept = await gFFI.userModel.recoverUnauthorized();
-        if (!_acceptsAccountRequest(generation)) return;
-        if (sessionKept) {
-          final retryToken = bind.mainGetLocalOption(key: 'access_token');
-          if (retryToken.isNotEmpty) {
-            response = await recentSessionService.getRecentSessions(
-              apiServer: apiServer,
-              accessToken: retryToken,
-              userId: userId,
-              limit: 5,
-            );
-            if (!_acceptsAccountRequest(generation)) return;
-          }
+        if (gFFI.userModel.authenticationError.value.isEmpty) {
+          gFFI.userModel.reportAuthenticationRequired();
         }
         if (response.isUnauthorized && !sessionKept && mounted) {
           showToast('비밀번호가 변경되어 다시 로그인해주세요');
@@ -409,6 +420,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
           setState(() {
             _recentSessions = [];
             _recentSessionsLoaded = false;
+            _recentSessionsError = '인증을 확인하지 못했습니다. 다시 로그인해 주세요.';
           });
           return;
         }
@@ -435,6 +447,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
           _recentSessions = [];
           _recentSessionsLoading = false;
           _recentSessionsLoaded = false;
+          _recentSessionsError = '최근 세션을 불러오지 못했습니다.';
         });
       }
     } catch (e) {
@@ -443,6 +456,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
       setState(() {
         _recentSessions = [];
         _recentSessionsLoaded = false;
+        _recentSessionsError = '최근 세션을 불러오지 못했습니다.';
       });
     } finally {
       if (_acceptsAccountRequest(generation) && _recentSessionsLoading) {
@@ -505,6 +519,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
 
     setState(() {
       _myDevicesLoading = true;
+      _myDevicesError = '';
     });
 
     try {
@@ -518,32 +533,33 @@ class _PeerTreeViewState extends State<PeerTreeView> {
           _myDevicesLoading = false;
           _myDevicesLoaded = false;
           _lastUserPkid = null;
+          _myDevicesError = '계정 정보를 확인한 후 다시 로그인해 주세요.';
         });
         return;
       }
 
-      var response = await deviceRegisterService.getRegisteredDevices(
-        apiServer: apiServer,
+      var sessionKept = true;
+      final response = await readAccountApi<DeviceListResponse>(
         accessToken: accessToken,
-        userPkid: userPkid,
+        read: (token) => deviceRegisterService.getRegisteredDevices(
+          apiServer: apiServer,
+          accessToken: token,
+          userPkid: userPkid,
+        ),
+        isUnauthorized: (response) => response.isUnauthorized,
+        recover: () async {
+          sessionKept = await gFFI.userModel.recoverUnauthorized();
+        },
+        currentAccessToken: () => bind.mainGetLocalOption(key: 'access_token'),
+        isCurrent: () => _acceptsAccountRequest(generation),
       );
       if (!_acceptsAccountRequest(generation)) return;
 
       // 401 응답 처리 (토큰 무효화)
       if (response.isUnauthorized) {
         debugPrint('PeerTreeView: 401 Unauthorized - Token invalidated');
-        final sessionKept = await gFFI.userModel.recoverUnauthorized();
-        if (!_acceptsAccountRequest(generation)) return;
-        if (sessionKept) {
-          final retryToken = bind.mainGetLocalOption(key: 'access_token');
-          if (retryToken.isNotEmpty) {
-            response = await deviceRegisterService.getRegisteredDevices(
-              apiServer: apiServer,
-              accessToken: retryToken,
-              userPkid: userPkid,
-            );
-            if (!_acceptsAccountRequest(generation)) return;
-          }
+        if (gFFI.userModel.authenticationError.value.isEmpty) {
+          gFFI.userModel.reportAuthenticationRequired();
         }
         if (response.isUnauthorized && !sessionKept && mounted) {
           showToast('비밀번호가 변경되어 다시 로그인해주세요');
@@ -558,6 +574,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
             _myDevices = [];
             _myDevicesLoaded = false;
             _lastUserPkid = null;
+            _myDevicesError = '인증을 확인하지 못했습니다. 다시 로그인해 주세요.';
           });
           return;
         }
@@ -616,6 +633,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
           _myDevicesLoading = false;
           _myDevicesLoaded = true;
           _lastUserPkid = userPkid;
+          _myDevicesError = response.success ? '' : '관리장치를 불러오지 못했습니다.';
         });
       }
     } catch (e) {
@@ -625,6 +643,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
         _myDevices = [];
         _myDevicesLoaded = false;
         _lastUserPkid = null;
+        _myDevicesError = '관리장치를 불러오지 못했습니다.';
       });
     } finally {
       if (_acceptsAccountRequest(generation) && _myDevicesLoading) {
@@ -674,36 +693,11 @@ class _PeerTreeViewState extends State<PeerTreeView> {
       final isLoggedIn = gFFI.userModel.isLogin;
       final generation = _accountScope.generation;
 
-      // 로그인 상태에서만 온라인 상태 쿼리 및 나의 관리장치 로드
+      // Account listeners and explicit retries load the API lists. Scheduling
+      // them from build() retried every 401/error immediately after setState,
+      // creating a permanent spinner and repeated requests with the same token.
       if (isLoggedIn) {
-        final currentUserPkid = gFFI.userModel.userPkid.value;
-        // userPkid가 변경되었거나 아직 로드되지 않았을 때만 로드
-        if (currentUserPkid.isNotEmpty &&
-            (_lastUserPkid != currentUserPkid || !_myDevicesLoaded)) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!_acceptsAccountRequest(generation)) return;
-            if (!_onlineQueried) {
-              _onlineQueried = true;
-              Future.delayed(Duration(milliseconds: 500), () {
-                if (!_acceptsAccountRequest(generation)) return;
-                _queryAllOnlineStatus();
-              });
-            }
-            // 나의 관리장치 로드 (한 번만)
-            if (!_myDevicesLoading &&
-                (_lastUserPkid != currentUserPkid || !_myDevicesLoaded)) {
-              _loadMyDevices();
-            }
-            // 최근 세션 로드
-            if (!_recentSessionsLoading && !_recentSessionsLoaded) {
-              _loadRecentSessions();
-            }
-            // 즐겨찾기 로드 (서버 API, 로그인/사용자 변경 시)
-            if (_lastUserPkid != currentUserPkid) {
-              loadFavPeers();
-            }
-          });
-        } else if (!_onlineQueried) {
+        if (!_onlineQueried) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!_acceptsAccountRequest(generation)) return;
             if (!_onlineQueried) {
@@ -1712,7 +1706,7 @@ class _PeerTreeViewState extends State<PeerTreeView> {
       .toList(growable: false);
 
   Widget _buildCategoryPlaceholder(
-      {required bool loading, required String text}) {
+      {required bool loading, required String text, VoidCallback? onRetry}) {
     if (loading) {
       return const Padding(
         padding: EdgeInsets.all(16),
@@ -1721,13 +1715,18 @@ class _PeerTreeViewState extends State<PeerTreeView> {
     }
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 12,
-          color: Colors.grey.shade500,
-          fontStyle: FontStyle.italic,
-        ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(text,
+              style: TextStyle(
+                fontSize: 12,
+                color: Colors.grey.shade500,
+                fontStyle: FontStyle.italic,
+              )),
+          if (onRetry != null)
+            TextButton(onPressed: onRetry, child: const Text('다시 시도')),
+        ],
       ),
     );
   }
@@ -1778,7 +1777,12 @@ class _PeerTreeViewState extends State<PeerTreeView> {
       placeholder: _myDevicesLoading || _myDevices.isEmpty
           ? _buildCategoryPlaceholder(
               loading: _myDevicesLoading,
-              text: translate('No devices registered'),
+              text: _myDevicesError.isNotEmpty
+                  ? _myDevicesError
+                  : translate('No devices registered'),
+              onRetry: _myDevicesError.isNotEmpty
+                  ? () => _loadMyDevices(force: true)
+                  : null,
             )
           : null,
     );
@@ -1830,7 +1834,12 @@ class _PeerTreeViewState extends State<PeerTreeView> {
       placeholder: _recentSessionsLoading || _recentSessions.isEmpty
           ? _buildCategoryPlaceholder(
               loading: _recentSessionsLoading,
-              text: '최근 연결 기록이 없습니다',
+              text: _recentSessionsError.isNotEmpty
+                  ? _recentSessionsError
+                  : '최근 연결 기록이 없습니다',
+              onRetry: _recentSessionsError.isNotEmpty
+                  ? () => _loadRecentSessions(force: true)
+                  : null,
             )
           : null,
     );

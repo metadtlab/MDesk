@@ -93,6 +93,10 @@ if %CLEAN_BUILD%==1 (
 
 echo.
 :BUILD_RUST
+if /i "%MDESK_BUILD_VARIANT%"=="B3" (
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\prepare_pyrowave.ps1"
+    if errorlevel 1 exit /b 1
+)
 echo [3/5] Building Rust DLL...
 cargo build --locked --features %MDESK_CARGO_FEATURES% --lib --release
 if errorlevel 1 (

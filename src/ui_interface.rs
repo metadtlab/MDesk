@@ -612,9 +612,12 @@ pub fn update_temporary_password() {
 #[inline]
 pub fn permanent_password() -> String {
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    return Config::get_permanent_password();
+    let stored = Config::get_permanent_password();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    return ipc::get_permanent_password();
+    let stored = ipc::get_permanent_password();
+    // Existing consumers use empty/non-empty to render setup state. Never
+    // expose a plaintext password or either verifier through this UI getter.
+    if stored.is_empty() { String::new() } else { "********".to_owned() }
 }
 
 #[inline]

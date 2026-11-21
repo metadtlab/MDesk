@@ -792,7 +792,7 @@ impl<T: InvokeUiSession> Session<T> {
         true
     }
 
-    pub fn alternative_codecs(&self) -> (bool, bool, bool, bool) {
+    pub fn alternative_codecs(&self) -> (bool, bool, bool, bool, bool) {
         let luid = self.lc.read().unwrap().adapter_luid;
         let mark_unsupported = self.lc.read().unwrap().mark_unsupported.clone();
         let decoder = scrap::codec::Decoder::supported_decodings(
@@ -810,7 +810,7 @@ impl<T: InvokeUiSession> Session<T> {
         av1 = av1 && enc.av1;
         h264 = h264 && enc.h264;
         h265 = h265 && enc.h265;
-        (vp8, av1, h264, h265)
+        (vp8, av1, h264, h265, enc.pyrowave && decoder.ability_pyrowave > 0)
     }
 
     pub fn update_supported_decodings(&self) {

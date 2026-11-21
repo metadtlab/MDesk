@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/user_model.dart';
+import 'package:flutter_hbb/models/login_failure.dart';
 import 'package:flutter_hbb/models/biometric_login.dart';
 import 'package:get/get.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -327,6 +328,7 @@ class LoginWidgetUserPass extends StatelessWidget {
   final RxString curOP;
   final Function() onLogin;
   final FocusNode? userFocusNode;
+  final bool showLockoutNotice;
   const LoginWidgetUserPass({
     Key? key,
     this.userFocusNode,
@@ -337,6 +339,7 @@ class LoginWidgetUserPass extends StatelessWidget {
     required this.isInProgress,
     required this.curOP,
     required this.onLogin,
+    this.showLockoutNotice = false,
   }) : super(key: key);
 
   @override
@@ -359,6 +362,13 @@ class LoginWidgetUserPass extends StatelessWidget {
               reRequestFocus: true,
               errorText: passMsg,
             ),
+            if (showLockoutNotice)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: Text(loginLockoutNotice,
+                    key: ValueKey('login-lockout-notice'),
+                    style: TextStyle(fontSize: 12)),
+              ),
             // NOT use Offstage to wrap LinearProgressIndicator
             if (isInProgress) const LinearProgressIndicator(),
             const SizedBox(height: 12.0),
@@ -413,6 +423,7 @@ Future<bool?> loginDialog() async {
 
   String? usernameMsg;
   String? passwordMsg;
+  var showLockoutNotice = false;
   var isInProgress = false;
   final RxString curOP = ''.obs;
   var dialogClosed = false;
@@ -531,6 +542,9 @@ Future<bool?> loginDialog() async {
         await handleLoginResponse(resp, true, close);
       } on RequestException catch (err) {
         passwordMsg = translate(err.cause);
+        if (err is LoginFailure && err.showLockoutNotice) {
+          showLockoutNotice = true;
+        }
       } catch (err) {
         passwordMsg = "Unknown Error: $err";
       }
@@ -652,6 +666,7 @@ Future<bool?> loginDialog() async {
             pass: password,
             usernameMsg: usernameMsg,
             passMsg: passwordMsg,
+            showLockoutNotice: showLockoutNotice,
             isInProgress: isInProgress,
             curOP: curOP,
             onLogin: onLogin,

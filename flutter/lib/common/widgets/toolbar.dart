@@ -59,8 +59,12 @@ class TToggleMenu {
   final Widget child;
   final bool value;
   final ValueChanged<bool?>? onChanged;
+  final String? tooltip;
   TToggleMenu(
-      {required this.child, required this.value, required this.onChanged});
+      {required this.child,
+      required this.value,
+      required this.onChanged,
+      this.tooltip});
 }
 
 handleOsPasswordEditIcon(
@@ -459,11 +463,11 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     codecs.add(av1);
     codecs.add(h264);
     codecs.add(h265);
+    codecs.add(codecsJson['pyrowave'] == true);
   } catch (e) {
     debugPrint("Show Codec Preference err=$e");
   }
-  final visible =
-      codecs.length == 4 && (codecs[0] || codecs[1] || codecs[2] || codecs[3]);
+  final visible = codecs.length == 5 && codecs.any((available) => available);
   if (!visible) return [];
   onChanged(String? value) async {
     if (value == null) return;
@@ -492,6 +496,7 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
     if (codecs[1]) radio('AV1', 'av1', codecs[1]),
     if (codecs[2]) radio('H264', 'h264', codecs[2]),
     if (codecs[3]) radio('H265', 'h265', codecs[3]),
+    if (codecs[4]) radio('PyroWave (LAN)', 'pyrowave', true),
   ];
 }
 
@@ -617,6 +622,22 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
   final perms = ffiModel.permissions;
   final sessionId = ffi.sessionId;
   final isDefaultConn = ffi.connType == ConnType.defaultConn;
+
+  if (isDefaultConn && pi.platformAdditions['desktop_region_updates'] == true) {
+    final enabled = await bind.sessionGetOption(
+        sessionId: sessionId, arg: kOptionDesktopRegionUpdates);
+    v.add(TToggleMenu(
+        value: enabled == 'Y',
+        onChanged: (value) async {
+          if (value == null) return;
+          await bind.sessionPeerOption(
+              sessionId: sessionId,
+              name: kOptionDesktopRegionUpdates,
+              value: value ? 'Y' : 'N');
+          bind.sessionChangePreferCodec(sessionId: sessionId);
+        },
+        child: Text(translate('Send only changed screen regions'))));
+  }
 
   // show quality monitor
   final option = 'show-quality-monitor';
@@ -778,10 +799,24 @@ List<TToggleMenu> toolbarPrivacyMode(
   final pi = ffiModel.pi;
   final sessionId = ffi.sessionId;
 
-  getDefaultMenu(Future<void> Function(SessionID sid, String opt) toggleFunc) {
+  String help(String? implKey) {
+    switch (implKey) {
+      case 'privacy_mode_impl_mag':
+      case 'privacy_mode_impl_exclude_from_capture':
+        return translate('privacy_mode_1_help');
+      case 'privacy_mode_impl_virtual_display':
+        return translate('privacy_mode_2_help');
+      default:
+        return translate('privacy_mode_help');
+    }
+  }
+
+  getDefaultMenu(Future<void> Function(SessionID sid, String opt) toggleFunc,
+      {String? implKey}) {
     final enabled = !ffi.ffiModel.viewOnly;
     return TToggleMenu(
         value: privacyModeState.isNotEmpty,
+        tooltip: help(implKey),
         onChanged: enabled
             ? (value) {
                 if (value == null) return;
@@ -825,7 +860,7 @@ List<TToggleMenu> toolbarPrivacyMode(
         bind.sessionTogglePrivacyMode(
             sessionId: sid, implKey: implKey, on: privacyModeState.isEmpty);
         togglePrivacyModeTime = DateTime.now();
-      })
+      }, implKey: implKey)
     ];
   } else {
     return privacyModeImpls.map((e) {
@@ -833,6 +868,7 @@ List<TToggleMenu> toolbarPrivacyMode(
       final implName = (e)[1] as String;
       return TToggleMenu(
           child: Text(translate(implName)),
+          tooltip: help(implKey),
           value: privacyModeState.value == implKey,
           onChanged: (value) {
             if (value == null) return;

@@ -9,7 +9,6 @@ set "CARGO_TARGET_DIR=%PROJECT_DIR%target"
 set "BUILD_OUTPUT=%CARGO_TARGET_DIR%\%TARGET%\release\mdeskmini.exe"
 set "DIST_DIR=%CARGO_TARGET_DIR%\windows-x86"
 set "OUTPUT=%DIST_DIR%\mdeskmini.exe"
-set "PACKAGE=%DIST_DIR%\MDeskMini-x86.zip"
 set "BUILD_ONLY=0"
 if /i "%~1"=="--build-only" set "BUILD_ONLY=1"
 if not "%~1"=="" if "%BUILD_ONLY%"=="0" goto :usage
@@ -18,6 +17,15 @@ if not "%~2"=="" goto :usage
 if not exist "%MANIFEST%" (
   echo ERROR: Cargo.toml not found: "%MANIFEST%"
   exit /b 1
+)
+
+if "%BUILD_ONLY%"=="0" (
+  where upx >nul 2>nul
+  if errorlevel 1 (
+    echo ERROR: UPX was not found in PATH.
+    echo Install UPX or add upx.exe to PATH, then run this again.
+    exit /b 1
+  )
 )
 
 rem One Win7-compatible EXE. Mini allows hardware codecs only on Windows 10+.
@@ -84,22 +92,36 @@ if not exist "%BUILD_OUTPUT%" (
 rem Check actual loader imports; lowering the PE version alone is insufficient.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%win7\verify_win7_binary.ps1" -Path "%BUILD_OUTPUT%" -Architecture x86
 if errorlevel 1 exit /b 1
-rem Keep the native PE intact; distribute a ZIP instead of an executable packer.
+rem Preserve Cargo's pristine output; pack only a fresh distribution copy.
 if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
 copy /y "%BUILD_OUTPUT%" "%OUTPUT%" >nul
+if errorlevel 1 exit /b 1
+if "%BUILD_ONLY%"=="1" goto :verify_output
+
+echo Compressing the x86 distribution EXE with UPX maximum settings...
+upx --best --lzma "%OUTPUT%"
+if errorlevel 1 (
+  echo ERROR: UPX compression failed.
+  exit /b 1
+)
+upx -t "%OUTPUT%"
+if errorlevel 1 (
+  echo ERROR: UPX integrity verification failed.
+  exit /b 1
+)
+
+:verify_output
+rem Recheck the final PE and generate its capability report after compression.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%win7\verify_win7_binary.ps1" -Path "%OUTPUT%" -Architecture x86
 if errorlevel 1 exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%verify_admin_manifest.ps1" -Path "%OUTPUT%"
 if errorlevel 1 exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%verify_build_capabilities.ps1" -Path "%OUTPUT%" -Variant "%MDESK_BUILD_VARIANT%" -Architecture x86 -MinimumSubsystemVersion 6.1 -RequireWindowsCodecPolicy -OutputJson "%OUTPUT%.capabilities.json"
 if errorlevel 1 exit /b 1
-if "%BUILD_ONLY%"=="1" goto :done
-powershell -NoProfile -ExecutionPolicy Bypass -File "%PROJECT_DIR%package_windows_x86.ps1" -Path "%OUTPUT%" -OutputZip "%PACKAGE%"
-if errorlevel 1 exit /b 1
-echo ZIP: %PACKAGE%
-
-:done
 echo.
 echo Unified Windows x86 build complete. Variant: %MDESK_BUILD_VARIANT%
+if "%BUILD_ONLY%"=="0" echo UPX: Maximum compression and integrity verification passed.
+if "%BUILD_ONLY%"=="1" echo Build only: UPX compression skipped.
 echo EXE: %OUTPUT%
 echo Capabilities: %OUTPUT%.capabilities.json
 exit /b 0

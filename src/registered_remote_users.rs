@@ -119,6 +119,22 @@ async fn save(json: &str) -> ResultType<String> {
     Ok(saved)
 }
 
+pub async fn commit_credentials(expected: &str, updated: &str) -> ResultType<()> {
+    match request(RegistryMessage::CompareAndSet(expected.into(), updated.into())).await {
+        Ok(Some(value)) if value == updated => {
+            // Keep the existing multi-session contract, but only the one-way
+            // record is copied. A failed local copy cannot undo the service commit.
+            if let Err(err) = LocalConfig::commit_registered_users(expected, updated) {
+                log::warn!("Credential service committed; local cache was not updated: {err}");
+            }
+            Ok(())
+        }
+        Err(error) if !crate::platform::is_installed() && service_absent(&error) =>
+            LocalConfig::commit_registered_users(expected, updated),
+        _ => bail!("Registration update was not committed; existing credentials retained"),
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 pub async fn ui_request(value: Option<&str>) -> String {
     let result = match value {

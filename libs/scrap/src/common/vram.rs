@@ -32,6 +32,7 @@ use hwcodec::{
 lazy_static::lazy_static! {
     static ref ENOCDE_NOT_USE: Arc<Mutex<HashMap<String, bool>>> = Default::default();
     static ref FALLBACK_GDI_DISPLAYS: Arc<Mutex<HashSet<String>>> = Default::default();
+    static ref FAILED_AV1_ADAPTERS: Mutex<HashSet<i64>> = Default::default();
 }
 
 #[derive(Debug, Clone)]
@@ -45,12 +46,18 @@ pub struct VRamEncoderConfig {
 }
 
 pub struct VRamEncoder {
-    encoder: Encoder,
+    encoder: TextureEncoder,
     pub format: DataFormat,
     ctx: EncodeContext,
     bitrate: u32,
     last_frame_len: usize,
     same_bad_len_counter: usize,
+}
+
+enum TextureEncoder {
+    Hwcodec(Encoder),
+    #[cfg(windows)]
+    NvencAv1(super::nvenc_av1::NvencAv1),
 }
 
 impl EncoderApi for VRamEncoder {
@@ -78,17 +85,24 @@ impl EncoderApi for VRamEncoder {
                         gop,
                     },
                 };
-                match Encoder::new(ctx.clone()) {
-                    Ok(encoder) => Ok(VRamEncoder {
-                        encoder,
-                        ctx,
-                        format: config.feature.data_format,
-                        bitrate,
-                        last_frame_len: 0,
-                        same_bad_len_counter: 0,
-                    }),
-                    Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
-                }
+                let encoder = match ctx.f.data_format {
+                    #[cfg(windows)]
+                    DataFormat::AV1 => {
+                        TextureEncoder::NvencAv1(super::nvenc_av1::NvencAv1::new(&ctx.d)?)
+                    }
+                    _ => TextureEncoder::Hwcodec(
+                        Encoder::new(ctx.clone())
+                            .map_err(|_| anyhow!("Failed to create texture encoder"))?,
+                    ),
+                };
+                Ok(VRamEncoder {
+                    encoder,
+                    ctx,
+                    format: config.feature.data_format,
+                    bitrate,
+                    last_frame_len: 0,
+                    same_bad_len_counter: 0,
+                })
             }
             _ => Err(anyhow!("encoder type mismatch")),
         }
@@ -124,7 +138,10 @@ impl EncoderApi for VRamEncoder {
             const MIN_BAD_LEN: usize = 100;
             const MAX_BAD_COUNTER: usize = 30;
             let this_frame_len = frames[0].data.len();
-            if this_frame_len < MIN_BAD_LEN && this_frame_len == self.last_frame_len {
+            if self.format != DataFormat::AV1
+                && this_frame_len < MIN_BAD_LEN
+                && this_frame_len == self.last_frame_len
+            {
                 self.same_bad_len_counter += 1;
                 if self.same_bad_len_counter >= MAX_BAD_COUNTER {
                     log::info!(
@@ -145,6 +162,7 @@ impl EncoderApi for VRamEncoder {
             match self.format {
                 DataFormat::H264 => vf.set_h264s(frames),
                 DataFormat::H265 => vf.set_h265s(frames),
+                DataFormat::AV1 => vf.set_av1s(frames),
                 _ => bail!("{:?} not supported", self.format),
             }
             Ok(vf)
@@ -178,7 +196,15 @@ impl EncoderApi for VRamEncoder {
             ratio,
         );
         if bitrate > 0 {
-            if self.encoder.set_bitrate((bitrate) as _).is_ok() {
+            let updated = match &mut self.encoder {
+                TextureEncoder::Hwcodec(hw) => hw.set_bitrate(bitrate as _).is_ok(),
+                #[cfg(windows)]
+                TextureEncoder::NvencAv1(hw) => {
+                    hw.set_bitrate(bitrate)?;
+                    true
+                }
+            };
+            if updated {
                 self.bitrate = bitrate;
             }
         }
@@ -202,11 +228,27 @@ impl EncoderApi for VRamEncoder {
     }
 
     fn disable(&self) {
-        HwCodecConfig::clear(true, true);
+        Self::disable_feature(&self.ctx.f);
     }
 }
 
 impl VRamEncoder {
+    pub(crate) fn disable_feature(feature: &FeatureContext) {
+        if feature.data_format == DataFormat::AV1 {
+            FAILED_AV1_ADAPTERS.lock().unwrap().insert(feature.luid);
+        } else {
+            HwCodecConfig::clear(true, true);
+        }
+    }
+
+    pub(crate) fn reset_av1_failures() {
+        FAILED_AV1_ADAPTERS.lock().unwrap().clear();
+    }
+
+    pub(crate) fn av1_failed() -> bool {
+        !FAILED_AV1_ADAPTERS.lock().unwrap().is_empty()
+    }
+
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)
@@ -235,6 +277,8 @@ impl VRamEncoder {
             return vec![];
         }
         let data_format = match format {
+            #[cfg(windows)]
+            CodecFormat::AV1 => DataFormat::AV1,
             CodecFormat::H264 => DataFormat::H264,
             CodecFormat::H265 => DataFormat::H265,
             _ => return vec![],
@@ -242,9 +286,17 @@ impl VRamEncoder {
         let v: Vec<_> = crate::hwcodec::HwCodecConfig::get()
             .vram_encode
             .drain(..)
-            .filter(|c| c.data_format == data_format)
+            .filter(|c| {
+                c.data_format == data_format
+                    && (format != CodecFormat::AV1
+                        || (c.driver == Driver::NV
+                            && !FAILED_AV1_ADAPTERS.lock().unwrap().contains(&c.luid)))
+            })
             .collect();
-        if crate::hwcodec::HwRamEncoder::try_get(format).is_some() {
+        if v.is_empty() {
+            return v;
+        }
+        if format != CodecFormat::AV1 && crate::hwcodec::HwRamEncoder::try_get(format).is_some() {
             // has fallback, no need to require all adapters support
             v
         } else {
@@ -273,13 +325,13 @@ impl VRamEncoder {
     }
 
     pub fn encode(&mut self, texture: *mut c_void, ms: i64) -> ResultType<Vec<EncodeFrame>> {
-        match self.encoder.encode(texture, ms) {
-            Ok(v) => {
-                let mut data = Vec::<EncodeFrame>::new();
-                data.append(v);
-                Ok(data)
-            }
-            Err(_) => Ok(Vec::<EncodeFrame>::new()),
+        match &mut self.encoder {
+            TextureEncoder::Hwcodec(hw) => Ok(hw
+                .encode(texture, ms)
+                .map(std::mem::take)
+                .unwrap_or_default()),
+            #[cfg(windows)]
+            TextureEncoder::NvencAv1(hw) => hw.encode(texture, ms),
         }
     }
 
@@ -395,6 +447,12 @@ pub(crate) fn check_available_vram() -> (Vec<FeatureContext>, Vec<DecodeContext>
     let available = Available {
         e: encoders.clone(),
         d: decoders.clone(),
+    };
+    #[cfg(windows)]
+    let encoders = {
+        let mut encoders = encoders;
+        encoders.extend(super::nvenc_av1::probe_adapters());
+        encoders
     };
     (
         encoders,

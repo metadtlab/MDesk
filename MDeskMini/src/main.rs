@@ -9,6 +9,11 @@ mod about;
 mod cert_prompt;
 #[cfg(target_os = "windows")]
 mod self_cleanup;
+#[cfg(target_os = "windows")]
+mod service_priority;
+
+#[cfg(target_os = "windows")]
+static INSTALLED_CONFIG_FILE: OnceLock<PathBuf> = OnceLock::new();
 
 use clap::{Parser, Subcommand, ValueEnum};
 use hbb_common::config::{self, Config};
@@ -32,8 +37,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use std::os::windows::ffi::OsStrExt;
-#[cfg(target_os = "windows")]
-use std::process::Command;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::{AtomicIsize, Ordering};
 #[cfg(target_os = "windows")]
@@ -98,10 +101,6 @@ const PROGRESS_HEIGHT: i32 = 10;
 const REMOTE_EXIT_IDLE_TICKS: u32 = 20;
 #[cfg(target_os = "windows")]
 const PORTABLE_SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(target_os = "windows")]
-const INSTALLED_MDESK_READY_TIMEOUT: Duration = Duration::from_secs(20);
-#[cfg(target_os = "windows")]
-const INSTALLED_MDESK_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
 #[cfg(target_os = "windows")]
 const TRAY_ICON_ID: u32 = 1;
 #[cfg(target_os = "windows")]
@@ -283,6 +282,22 @@ fn main() {
     // In-memory only; leave the installed application's preferences untouched.
     os_support::apply_codec_policy();
     let first_arg = std::env::args().nth(1);
+    #[cfg(target_os = "windows")]
+    if first_arg.as_deref() == Some("--mini-service-guard") {
+        let args: Vec<_> = std::env::args().collect();
+        let result = if args.len() == 4 {
+            args[2].parse::<u32>().map_err(std::io::Error::other).and_then(|pid|
+                platform::windows::service_handover::run_guard(pid, &args[3]))
+        } else { Err(std::io::Error::other("Invalid service recovery arguments")) };
+        if let Err(error) = result {
+            // A live parent displays startup errors. Recovery failure after the
+            // parent died must remain visible even though its log cleanup ran.
+            if writeln!(std::io::stdout(), "ERROR {error}").is_err() {
+                show_error_popup("MDesk 서비스 복구", &format!("MDesk 서비스를 확인해 주세요.\n\n{error}"));
+            }
+        }
+        return;
+    }
     // Must precede logging, cleanup guards, configuration, elevation checks and
     // any host initialization. Build verification must never start a session.
     if first_arg.as_deref() == Some("capabilities") {
@@ -304,9 +319,22 @@ fn main() {
         return;
     }
     let _secure_log_cleanup = SecureLogCleanup;
+    #[cfg(target_os = "windows")]
+    {
+        // Signed branding may change the installed service/config name. Resolve
+        // it before any profile access or handover, consistently for helpers.
+        if hbb_common::tcp::init_sodium().is_err() {
+            show_error_popup("MDeskMini", "암호화 초기화에 실패했습니다.");
+            std::process::exit(1);
+        }
+        common::load_custom_client();
+        // Capture the source path without loading/migrating the installed data.
+        let _ = INSTALLED_CONFIG_FILE.set(Config::file());
+        config::enable_mini_profile();
+    }
     common::mark_mdeskmini_process_tree();
     // Applies before internal --server/--cm dispatch too, without changing the
-    // installed client's preferences or the existing installed-MDesk handoff.
+    // installed client's preferences.
     config::require_websocket_for_process();
     let delegates_to_core_main = is_rustdesk_internal_arg(first_arg.as_deref())
         || internal_mode_from_arg(first_arg.as_deref()).is_some();
@@ -875,6 +903,19 @@ fn run_serve(options: ServeOptions) {
         "프로그램을 초기화하고 있습니다.",
     );
 
+    #[cfg(target_os = "windows")]
+    let service_priority = match service_priority::ServicePriority::prepare(INSTALLED_CONFIG_FILE.get().unwrap()) {
+        Ok(priority) => {
+            diagnostic_event("service_priority.prepared", &format!("installed={}", priority.installed));
+            priority
+        }
+        Err(error) => {
+            diagnostic_event("service_priority.failed", &error);
+            show_error_popup("MDeskMini", &error);
+            secure_process_exit(1);
+        }
+    };
+
     if !init_runtime_for_serve() {
         diagnostic_event("runtime.failed", "serve runtime initialization failed");
         #[cfg(target_os = "windows")]
@@ -889,38 +930,6 @@ fn run_serve(options: ServeOptions) {
     diagnostic_event(
         "runtime.ready",
         &format!("local_peer_id={}", Config::get_id()),
-    );
-
-    #[cfg(target_os = "windows")]
-    if let Some(installed_exe) = installed_mdesk_executable() {
-        diagnostic_event("installed_mdesk.detected", &format!("path={installed_exe}"));
-        let result = run_installed_mdesk_handoff(&options, waiting_window.as_ref(), &installed_exe);
-        if let Err(err) = result {
-            diagnostic_event("installed_mdesk.handoff_failed", &err);
-            eprintln!("installed MDesk handoff failed: {err}");
-            update_startup_progress(
-                waiting_window.as_ref(),
-                100,
-                "MDesk 연결 준비 실패",
-                "설치된 MDesk의 원격 준비 상태를 확인하지 못했습니다.",
-            );
-            show_error_popup(
-                "MDeskMini",
-                &format!(
-                    "설치된 MDesk를 실행했지만 원격 연결 준비를 완료하지 못했습니다.\n\n{err}"
-                ),
-            );
-        }
-        if let Some(window) = waiting_window.take() {
-            window.close();
-        }
-        common::global_clean();
-        diagnostic_event("process.exit", "installed MDesk handoff path completed");
-        return;
-    }
-    diagnostic_event(
-        "installed_mdesk.not_found",
-        "continuing in portable host mode",
     );
 
     #[cfg(target_os = "windows")]
@@ -952,6 +961,17 @@ fn run_serve(options: ServeOptions) {
         }
     };
     let certificate_verified = cert_verification.is_some();
+    #[cfg(target_os = "windows")]
+    {
+        update_startup_progress(waiting_window.as_ref(), 50, "MDesk 준비중",
+            "기존 서비스를 잠시 중지하고 Mini로 전환하고 있습니다.");
+        if let Err(error) = service_priority.take_over() {
+            diagnostic_event("service_priority.failed", &error);
+            show_error_popup("MDeskMini", &error);
+            secure_process_exit(1);
+        }
+        diagnostic_event("service_priority.ready", "exclusive Mini host ready; recovery guard active");
+    }
     apply_host_policy(&options);
     diagnostic_event("policy.applied", "host acceptance policy applied");
     if let Some(verification) = cert_verification.clone() {
@@ -997,14 +1017,6 @@ fn run_serve(options: ServeOptions) {
     );
     flutter_ffi::cm_init();
     diagnostic_event("connection_manager.ready", "connection manager initialized");
-    if let Some(verification) = cert_verification.clone() {
-        report_readiness_stage_async(
-            verification,
-            options.api.clone().unwrap_or_default(),
-            "service_ready",
-        );
-    }
-
     #[cfg(target_os = "windows")]
     update_startup_progress(
         waiting_window.as_ref(),
@@ -1041,6 +1053,20 @@ fn run_serve(options: ServeOptions) {
         start_server(true, false);
         diagnostic_event("server.thread.exit", "host server thread returned");
     });
+    #[cfg(target_os = "windows")]
+    if let Err(error) = service_priority::wait_host_ready() {
+        diagnostic_event("server.start_failed", &error);
+        show_error_popup("MDeskMini", &error);
+        secure_process_exit(1);
+    }
+    if let Some(verification) = cert_verification.clone() {
+        report_readiness_stage_async(
+            verification,
+            options.api.clone().unwrap_or_default(),
+            "service_ready",
+        );
+    }
+
     if let Some(verification) = cert_verification {
         diagnostic_event(
             "rendezvous.reporter_spawn",
@@ -1120,14 +1146,19 @@ fn init_runtime() -> bool {
 }
 
 fn init_runtime_for_serve() -> bool {
+    // Mini's SYSTEM/GPU/Explorer helpers must not clear the active host's
+    // password. Only the primary serve entry resets its isolated profile.
+    #[cfg(target_os = "windows")]
+    Config::set_permanent_password("");
     if !init_runtime() {
         return false;
     }
 
     diagnostic_event(
         "runtime.custom_client.begin",
-        "loading custom client settings",
+        "using custom client settings resolved at process entry",
     );
+    #[cfg(not(target_os = "windows"))]
     common::load_custom_client();
     diagnostic_event(
         "runtime.custom_client.complete",
@@ -1152,287 +1183,6 @@ fn init_runtime_for_serve() -> bool {
     );
 
     true
-}
-
-#[cfg(target_os = "windows")]
-fn installed_mdesk_executable() -> Option<String> {
-    let (_, _, _, installed_exe) = platform::windows::get_install_info();
-    let installed_path = std::path::Path::new(&installed_exe);
-    if !installed_path.is_file() {
-        return None;
-    }
-
-    let current_exe = std::env::current_exe().ok()?;
-    if same_windows_path(installed_path, &current_exe) {
-        return None;
-    }
-
-    Some(installed_exe)
-}
-
-#[cfg(target_os = "windows")]
-fn same_windows_path(left: &std::path::Path, right: &std::path::Path) -> bool {
-    let left = left.canonicalize().unwrap_or_else(|_| left.to_path_buf());
-    let right = right.canonicalize().unwrap_or_else(|_| right.to_path_buf());
-    left.to_string_lossy()
-        .eq_ignore_ascii_case(&right.to_string_lossy())
-}
-
-#[cfg(target_os = "windows")]
-fn run_installed_mdesk_handoff(
-    options: &ServeOptions,
-    waiting_window: Option<&WaitingWindow>,
-    installed_exe: &str,
-) -> Result<(), String> {
-    diagnostic_event(
-        "installed_mdesk.handoff_begin",
-        &format!("path={installed_exe}"),
-    );
-    update_startup_progress(
-        waiting_window,
-        15,
-        "설치된 MDesk 확인",
-        "설치된 MDesk를 사용하여 원격 연결을 준비합니다.",
-    );
-    let verification = require_certificate(apply_certificate_bootstrap(options))?;
-    show_information_popup(
-        "MDeskMini",
-        "MDesk가 이미 설치되어 있습니다.\n설치된 MDesk를 실행하여 원격 연결을 준비합니다.",
-    );
-
-    Command::new(installed_exe)
-        .env_remove(common::MDESKMINI_PROCESS_MARKER_ENV)
-        .env_remove(common::MDESKMINI_FIREWALL_BOOTSTRAPPED_ENV)
-        .spawn()
-        .map_err(|err| format!("설치된 MDesk를 실행할 수 없습니다: {err}"))?;
-    diagnostic_event("installed_mdesk.spawned", "installed MDesk process spawned");
-
-    update_startup_progress(
-        waiting_window,
-        30,
-        "설치된 MDesk 실행 중",
-        "인증번호와 원격 연결 정책을 확인하고 있습니다.",
-    );
-    apply_host_policy(options);
-    report_readiness_stage(
-        &verification,
-        options.api.as_deref().unwrap_or_default(),
-        "preparing",
-    )?;
-
-    ensure_host_accepting_mode();
-    update_startup_progress(
-        waiting_window,
-        55,
-        "설치된 MDesk 연결 중",
-        "설치된 서비스가 응답할 때까지 기다리고 있습니다.",
-    );
-
-    wait_for_installed_mdesk_ready(
-        options,
-        &verification,
-        options.api.as_deref().unwrap_or_default(),
-        waiting_window,
-    )?;
-
-    update_startup_progress(
-        waiting_window,
-        100,
-        "원격 연결 준비 완료",
-        "설치된 MDesk가 준비되었습니다. 원격 연결을 시작할 수 있습니다.",
-    );
-    thread::sleep(Duration::from_millis(700));
-    diagnostic_event(
-        "installed_mdesk.handoff_complete",
-        "remote ready was reported",
-    );
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn wait_for_installed_mdesk_ready(
-    options: &ServeOptions,
-    verification: &CertVerification,
-    api_hint: &str,
-    waiting_window: Option<&WaitingWindow>,
-) -> Result<(), String> {
-    let runtime = hbb_common::tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|err| format!("설치된 MDesk 상태 확인기를 만들 수 없습니다: {err}"))?;
-    let started_at = Instant::now();
-    let mut configuration_synced = false;
-    let mut service_reported = false;
-    let mut last_status = "설치된 MDesk 서비스의 응답을 기다리는 중".to_owned();
-
-    while started_at.elapsed() < INSTALLED_MDESK_READY_TIMEOUT {
-        match query_installed_mdesk_online_status(&runtime) {
-            Ok((online, confirmed)) => {
-                diagnostic_event(
-                    "installed_mdesk.status",
-                    &format!(
-                        "online={online} confirmed={confirmed} elapsed_ms={}",
-                        started_at.elapsed().as_millis()
-                    ),
-                );
-                if !configuration_synced {
-                    match sync_installed_mdesk_host_config(&runtime, options) {
-                        Ok(()) => {
-                            configuration_synced = true;
-                            diagnostic_event(
-                                "installed_mdesk.config_synced",
-                                "host configuration synchronized",
-                            );
-                        }
-                        Err(err) => {
-                            diagnostic_event("installed_mdesk.config_sync_failed", &err);
-                            last_status = err;
-                            thread::sleep(INSTALLED_MDESK_READY_POLL_INTERVAL);
-                            continue;
-                        }
-                    }
-                }
-
-                if !service_reported {
-                    report_readiness_stage(verification, api_hint, "service_ready")?;
-                    service_reported = true;
-                    update_startup_progress(
-                        waiting_window,
-                        75,
-                        "설치된 MDesk 서비스 확인",
-                        "원격 서버 등록이 완료될 때까지 기다리고 있습니다.",
-                    );
-                }
-
-                last_status = format!("설치된 MDesk 상태: online={online}, confirmed={confirmed}");
-                if online > 0 {
-                    report_remote_ready(verification, api_hint)?;
-                    println!(
-                        "installed MDesk is online; remote ready reported: online={online} confirmed={confirmed}"
-                    );
-                    return Ok(());
-                }
-            }
-            Err(err) => {
-                diagnostic_event("installed_mdesk.status_error", &err);
-                last_status = err;
-            }
-        }
-        thread::sleep(INSTALLED_MDESK_READY_POLL_INTERVAL);
-    }
-
-    Err(format!(
-        "{}초 동안 설치된 MDesk의 온라인 상태를 확인하지 못했습니다. 마지막 상태: {last_status}",
-        INSTALLED_MDESK_READY_TIMEOUT.as_secs()
-    ))
-}
-
-#[cfg(target_os = "windows")]
-fn query_installed_mdesk_online_status(
-    runtime: &hbb_common::tokio::runtime::Runtime,
-) -> Result<(i64, bool), String> {
-    runtime.block_on(async {
-        let mut connection = librustdesk::ipc::connect(1_200, "")
-            .await
-            .map_err(|err| format!("설치된 MDesk 서비스에 연결할 수 없습니다: {err}"))?;
-        connection
-            .send(&librustdesk::ipc::Data::OnlineStatus(None))
-            .await
-            .map_err(|err| format!("설치된 MDesk에 상태 확인을 보낼 수 없습니다: {err}"))?;
-        match connection
-            .next_timeout(1_200)
-            .await
-            .map_err(|err| format!("설치된 MDesk 상태 응답을 받을 수 없습니다: {err}"))?
-        {
-            Some(librustdesk::ipc::Data::OnlineStatus(Some(status))) => Ok(status),
-            Some(other) => Err(format!(
-                "설치된 MDesk가 예상하지 못한 상태를 보냈습니다: {other:?}"
-            )),
-            None => Err("설치된 MDesk가 빈 상태 응답을 보냈습니다.".to_owned()),
-        }
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn sync_installed_mdesk_host_config(
-    runtime: &hbb_common::tokio::runtime::Runtime,
-    options: &ServeOptions,
-) -> Result<(), String> {
-    runtime.block_on(async {
-        let mut connection = librustdesk::ipc::connect(1_200, "")
-            .await
-            .map_err(|err| format!("설치된 MDesk 설정 채널에 연결할 수 없습니다: {err}"))?;
-        connection
-            .send(&librustdesk::ipc::Data::Options(None))
-            .await
-            .map_err(|err| format!("설치된 MDesk 설정을 요청할 수 없습니다: {err}"))?;
-        let mut installed_options = match connection
-            .next_timeout(1_200)
-            .await
-            .map_err(|err| format!("설치된 MDesk 설정을 받을 수 없습니다: {err}"))?
-        {
-            Some(librustdesk::ipc::Data::Options(Some(options))) => options,
-            Some(other) => {
-                return Err(format!(
-                    "설치된 MDesk가 예상하지 못한 설정 응답을 보냈습니다: {other:?}"
-                ));
-            }
-            None => return Err("설치된 MDesk가 빈 설정 응답을 보냈습니다.".to_owned()),
-        };
-
-        for key in [
-            "approve-mode",
-            "api-server",
-            "custom-certno",
-            "custom-agentid",
-            "custom-id",
-            "stop-service",
-            "verification-method",
-        ] {
-            let value = Config::get_option(key);
-            if value.is_empty() {
-                installed_options.remove(key);
-            } else {
-                installed_options.insert(key.to_owned(), value);
-            }
-        }
-
-        connection
-            .send(&librustdesk::ipc::Data::Options(Some(installed_options)))
-            .await
-            .map_err(|err| format!("설치된 MDesk 설정을 적용할 수 없습니다: {err}"))?;
-        match connection
-            .next_timeout(1_200)
-            .await
-            .map_err(|err| format!("설치된 MDesk 설정 적용 응답을 받을 수 없습니다: {err}"))?
-        {
-            Some(librustdesk::ipc::Data::Options(None)) => {}
-            Some(other) => {
-                return Err(format!(
-                    "설치된 MDesk가 예상하지 못한 설정 적용 응답을 보냈습니다: {other:?}"
-                ));
-            }
-            None => return Err("설치된 MDesk가 설정 적용을 확인하지 않았습니다.".to_owned()),
-        }
-
-        if let Some(password) = options.password.as_deref() {
-            let password = password.trim();
-            if !password.is_empty() {
-                connection
-                    .send(&librustdesk::ipc::Data::Config((
-                        "permanent-password".to_owned(),
-                        Some(password.to_owned()),
-                    )))
-                    .await
-                    .map_err(|err| {
-                        format!("설치된 MDesk에 원격 비밀번호를 적용할 수 없습니다: {err}")
-                    })?;
-            }
-        }
-
-        println!("installed MDesk host configuration synchronized");
-        Ok(())
-    })
 }
 
 fn is_rolled_back_private_server(current: &str, rolled_back: &str) -> bool {
@@ -1576,6 +1326,11 @@ fn clear_clipboard_cert_if_matches(expected_certnum: &str) {
 #[cfg(target_os = "windows")]
 fn clear_windows_clipboard() -> Result<(), String> {
     let _clipboard = open_windows_clipboard()?;
+    // The clipboard may have changed since the certificate was read. Never
+    // clear a newly copied file selection while finishing certificate setup.
+    if librustdesk::clipboard_file::has_file_clipboard() {
+        return Err("file clipboard preserved during certificate cleanup".to_owned());
+    }
     unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard failed: {err}"))
 }
 
@@ -1620,7 +1375,15 @@ fn open_windows_clipboard() -> Result<WindowsClipboardGuard, String> {
 fn read_windows_clipboard_text() -> Result<String, String> {
     const CF_UNICODETEXT: u32 = 13;
 
+    if librustdesk::clipboard_file::has_file_clipboard() {
+        diagnostic_event("cert.clipboard.skipped", "file clipboard belongs to the file-copy service");
+        return Err("file clipboard is not certificate text".to_owned());
+    }
     let _clipboard = open_windows_clipboard()?;
+    // Recheck while open: a file copy could win the race with OpenClipboard.
+    if librustdesk::clipboard_file::has_file_clipboard() {
+        return Err("file clipboard is not certificate text".to_owned());
+    }
     let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }
         .map_err(|err| format!("GetClipboardData(CF_UNICODETEXT) failed: {err}"))?;
     let global = HGLOBAL(handle.0);
@@ -3348,19 +3111,6 @@ mod tests {
             decode_windows_clipboard_text(&units).unwrap(),
             "certno:3276"
         );
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn installed_mdesk_path_comparison_is_case_insensitive() {
-        assert!(same_windows_path(
-            std::path::Path::new(r"C:\Program Files\MDesk\MDesk.exe"),
-            std::path::Path::new(r"c:\program files\mdesk\mdesk.EXE")
-        ));
-        assert!(!same_windows_path(
-            std::path::Path::new(r"C:\Program Files\MDesk\MDesk.exe"),
-            std::path::Path::new(r"C:\Users\owner\Downloads\MDeskMini.exe")
-        ));
     }
 
     #[test]

@@ -12,7 +12,8 @@ use winapi::{
             RevertToSelf,
         },
         winnt::{
-            TokenElevation, TokenLinkedToken, TokenUser, WinLocalSystemSid, HANDLE,
+            SecurityImpersonation, TokenElevation, TokenImpersonation, TokenImpersonationLevel,
+            TokenLinkedToken, TokenPrimary, TokenType, TokenUser, WinLocalSystemSid, HANDLE,
             TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_IMPERSONATE, TOKEN_LINKED_TOKEN, TOKEN_QUERY,
             TOKEN_USER,
         },
@@ -59,6 +60,46 @@ fn is_system(token: HANDLE) -> ResultType<bool> {
 
 fn elevated(token: HANDLE) -> ResultType<bool> {
     Ok(token_info::<TOKEN_ELEVATION>(token, TokenElevation)?.TokenIsElevated != 0)
+}
+
+fn restricted_user_token(user: HANDLE) -> ResultType<RAIIHandle> {
+    // LUA_TOKEN removes administrator SIDs; DISABLE_MAX_PRIVILEGE removes all
+    // privileges except traversal. Never retry as the original elevated token.
+    let mut token = null_mut();
+    if unsafe {
+        CreateRestrictedToken(
+            user,
+            0x1 | 0x4,
+            0,
+            null_mut(),
+            0,
+            null_mut(),
+            0,
+            null_mut(),
+            &mut token,
+        )
+    } == FALSE
+    {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(RAIIHandle(token))
+}
+
+fn select_limited_token(user: HANDLE, linked: Option<RAIIHandle>) -> ResultType<RAIIHandle> {
+    if let Some(token) = linked {
+        let kind = token_info::<u32>(token.0, TokenType)?;
+        let usable = kind == TokenPrimary
+            || (kind == TokenImpersonation
+                && token_info::<u32>(token.0, TokenImpersonationLevel)? >= SecurityImpersonation);
+        if usable {
+            return Ok(token);
+        }
+        // TokenLinkedToken can return an identification-only token. It can be
+        // queried but cannot access files (ERROR_BAD_IMPERSONATION_LEVEL), even
+        // when ImpersonateLoggedOnUser accepts it. Restrict the original user
+        // token instead, just as when no linked token exists.
+    }
+    restricted_user_token(user)
 }
 
 // This guard never leaves a synchronous scope. Never hold it across .await or
@@ -127,32 +168,10 @@ impl FileAccessGuard {
         };
         let linked;
         let limited = if elevated(user)? {
-            linked = match token_info::<TOKEN_LINKED_TOKEN>(user, TokenLinkedToken) {
-                Ok(token) => RAIIHandle(token.LinkedToken),
-                Err(_) => {
-                    // UAC-disabled/network logons may have no linked token. LUA_TOKEN
-                    // removes administrator SIDs; DISABLE_MAX_PRIVILEGE removes all
-                    // privileges except traversal. Never retry as the original token.
-                    let mut token = null_mut();
-                    if unsafe {
-                        CreateRestrictedToken(
-                            user,
-                            0x1 | 0x4,
-                            0,
-                            null_mut(),
-                            0,
-                            null_mut(),
-                            0,
-                            null_mut(),
-                            &mut token,
-                        )
-                    } == FALSE
-                    {
-                        return Err(io::Error::last_os_error().into());
-                    }
-                    RAIIHandle(token)
-                }
-            };
+            let candidate = token_info::<TOKEN_LINKED_TOKEN>(user, TokenLinkedToken)
+                .ok()
+                .map(|token| RAIIHandle(token.LinkedToken));
+            linked = select_limited_token(user, candidate)?;
             linked.0
         } else {
             user
@@ -191,6 +210,88 @@ impl Drop for FileAccessGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identification_only_linked_token_can_read_with_restricted_fallback() {
+        use winapi::um::{
+            securitybaseapi::DuplicateTokenEx,
+            winnt::{SecurityIdentification, TokenImpersonation},
+        };
+        let before = effective_identity();
+        assert!(!before.0, "run on a fresh test thread");
+        let mut process = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    &mut process,
+                )
+            },
+            FALSE
+        );
+        let process = RAIIHandle(process);
+        let restricted = restricted_user_token(process.0).unwrap();
+        let mut identification = null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    restricted.0,
+                    TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE,
+                    null_mut(),
+                    SecurityIdentification,
+                    TokenImpersonation,
+                    &mut identification,
+                )
+            },
+            FALSE
+        );
+        let identification = RAIIHandle(identification);
+        // Reproduce the customer error using a real, non-elevated Windows token.
+        assert!(!elevated(identification.0).unwrap());
+        let original_error = if unsafe { ImpersonateLoggedOnUser(identification.0) } == FALSE {
+            io::Error::last_os_error().raw_os_error()
+        } else {
+            // Some Windows versions accept the token but deny the subsequent IO.
+            let guard = FileAccessGuard {
+                previous: None,
+                changed: true,
+            };
+            let result = std::fs::read_dir(std::env::temp_dir());
+            drop(guard);
+            result.err().and_then(|error| error.raw_os_error())
+        };
+        assert_eq!(original_error, Some(1346));
+        eprintln!(
+            "Reproduced original file-access error: {:?}",
+            original_error
+        );
+        let limited = select_limited_token(process.0, Some(identification)).unwrap();
+        assert!(!is_system(limited.0).unwrap());
+        assert!(!elevated(limited.0).unwrap());
+        assert_ne!(
+            unsafe { ImpersonateLoggedOnUser(limited.0) },
+            FALSE,
+            "limited token must support file access: {}",
+            io::Error::last_os_error()
+        );
+        let guard = FileAccessGuard {
+            previous: None,
+            changed: true,
+        };
+        let read_result = std::fs::read_dir(std::env::temp_dir());
+        let nested = FileAccessGuard::enter();
+        let nested_ok = nested.is_ok();
+        drop(nested);
+        drop(guard);
+        assert!(
+            read_result.is_ok(),
+            "restricted directory read failed: {:?}",
+            read_result.err()
+        );
+        assert!(nested_ok, "nested file access must remain available");
+        assert_eq!(effective_identity(), before);
+    }
 
     fn effective_identity() -> (bool, bool, bool) {
         let mut token = null_mut();

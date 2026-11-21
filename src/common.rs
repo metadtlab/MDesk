@@ -177,7 +177,7 @@ pub fn global_init() -> bool {
     // 포터블 모드에서 시작 시 고정 비밀번호 삭제
     #[cfg(windows)]
     {
-        if is_running_portable() {
+        if is_running_portable() && !is_mdeskmini_process() {
             clear_permanent_password_on_start();
         }
         // 관리자 권한이 있을 때만 방화벽 규칙 자동 추가

@@ -36,6 +36,12 @@ cfg_if! {
 }
 
 pub mod codec;
+pub mod codec_policy;
+pub mod desktop_regions;
+#[cfg(all(windows, feature = "vram"))]
+mod nvenc_av1;
+#[cfg(all(windows, feature = "vram"))]
+pub mod pyrowave;
 pub mod convert;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
@@ -127,6 +133,12 @@ pub fn would_block_if_equal(old: &mut Vec<u8>, b: &[u8]) -> std::io::Result<()> 
 }
 
 pub trait TraitCapturer {
+    #[cfg(windows)]
+    fn supports_desktop_regions(&self) -> bool {
+        false
+    }
+    #[cfg(windows)]
+    fn set_desktop_regions(&mut self, _enabled: bool) {}
     // We doesn't support
     #[cfg(not(any(target_os = "ios")))]
     fn frame<'a>(&'a mut self, timeout: std::time::Duration) -> std::io::Result<Frame<'a>>;
@@ -204,6 +216,8 @@ impl Frame<'_> {
 }
 
 pub enum EncodeInput<'a> {
+    #[cfg(windows)]
+    Desktop(&'a PixelBuffer<'a>),
     YUV(&'a [u8]),
     Texture((*mut c_void, usize)),
 }
@@ -294,9 +308,11 @@ pub enum CodecName {
 
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub enum CodecFormat {
+    DesktopRegions,
     VP8,
     VP9,
     AV1,
+    PyroWave,
     H264,
     H265,
     Unknown,
@@ -308,6 +324,8 @@ impl From<&VideoFrame> for CodecFormat {
             Some(video_frame::Union::Vp8s(_)) => CodecFormat::VP8,
             Some(video_frame::Union::Vp9s(_)) => CodecFormat::VP9,
             Some(video_frame::Union::Av1s(_)) => CodecFormat::AV1,
+            Some(video_frame::Union::DesktopRegions(_)) => CodecFormat::DesktopRegions,
+            Some(video_frame::Union::Pyrowaves(_)) => CodecFormat::PyroWave,
             Some(video_frame::Union::H264s(_)) => CodecFormat::H264,
             Some(video_frame::Union::H265s(_)) => CodecFormat::H265,
             _ => CodecFormat::Unknown,
@@ -321,6 +339,8 @@ impl From<&video_frame::Union> for CodecFormat {
             video_frame::Union::Vp8s(_) => CodecFormat::VP8,
             video_frame::Union::Vp9s(_) => CodecFormat::VP9,
             video_frame::Union::Av1s(_) => CodecFormat::AV1,
+            video_frame::Union::DesktopRegions(_) => CodecFormat::DesktopRegions,
+            video_frame::Union::Pyrowaves(_) => CodecFormat::PyroWave,
             video_frame::Union::H264s(_) => CodecFormat::H264,
             video_frame::Union::H265s(_) => CodecFormat::H265,
             _ => CodecFormat::Unknown,
@@ -346,6 +366,8 @@ impl ToString for CodecFormat {
             CodecFormat::VP8 => "VP8".into(),
             CodecFormat::VP9 => "VP9".into(),
             CodecFormat::AV1 => "AV1".into(),
+            CodecFormat::DesktopRegions => "Desktop Regions".into(),
+            CodecFormat::PyroWave => "PyroWave".into(),
             CodecFormat::H264 => "H264".into(),
             CodecFormat::H265 => "H265".into(),
             CodecFormat::Unknown => "Unknown".into(),

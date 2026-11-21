@@ -64,6 +64,8 @@ pub mod input_service {
     pub const NAME_WINDOW_FOCUS: &'static str = "";
 }
 
+#[cfg(windows)]
+mod cm_startup;
 mod connection;
 mod password_attempts;
 pub mod display_service;
@@ -576,6 +578,14 @@ fn should_start_embedded_server(
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tokio::main]
 pub async fn start_server(is_server: bool, no_server: bool) {
+    #[cfg(windows)]
+    while !crate::common::is_mdeskmini_process()
+        && crate::platform::windows::service_handover::handover_active(&crate::get_app_name())
+    {
+        // Mini temporarily owns the same identity. Do not start or sync another
+        // host while its installed service is intentionally stopped.
+        hbb_common::sleep(0.5).await;
+    }
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
@@ -611,7 +621,9 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         tokio::spawn(async { sync_and_watch_config_dir().await });
         #[cfg(target_os = "windows")]
-        crate::platform::try_kill_broker();
+        if !crate::common::is_mdeskmini_process() {
+            crate::platform::try_kill_broker();
+        }
         #[cfg(feature = "hwcodec")]
         scrap::hwcodec::start_check_process();
         crate::RendezvousMediator::start_all().await;

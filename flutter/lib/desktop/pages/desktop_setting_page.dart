@@ -17,7 +17,6 @@ import 'package:flutter_hbb/desktop/widgets/mdesk_about.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
-import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/plugin/manager.dart';
 import 'package:flutter_hbb/plugin/widgets/desktop_settings.dart';
 import 'package:get/get.dart';
@@ -147,6 +146,7 @@ class DesktopSettingPage extends StatefulWidget {
       _DesktopSettingPageState(initialTabkey);
 
   static void switch2page(SettingsTabKey page) {
+    if (gFFI.userModel.isAgentOnly) return;
     try {
       int index = tabKeys.indexOf(page);
       if (index == -1) {
@@ -425,7 +425,9 @@ class _GeneralState extends State<_General> {
       children: [
         if (!isWeb) service(),
         theme(),
-        userExperience(),
+        Obx(() => gFFI.userModel.isAgentOnly
+            ? const SizedBox.shrink()
+            : userExperience()),
         _Card(title: 'Language', children: [language()]),
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
@@ -468,6 +470,7 @@ class _GeneralState extends State<_General> {
         bind.mainGetLocalOption(key: kLocalOptionUserExperienceMode));
 
     onChanged(String value) async {
+      if (gFFI.userModel.isAgentOnly) return;
       final mode = normalizeUserExperienceMode(value);
       await bind.mainSetLocalOption(
           key: kLocalOptionUserExperienceMode, value: mode);
@@ -919,6 +922,7 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
 
   // 등록된 원격자 목록
   List<Map<String, String>> registeredUsers = [];
+  String _registeredUsersRevision = '';
 
   @override
   void initState() {
@@ -926,96 +930,40 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
     _loadRegisteredUsers();
   }
 
-  // 암호화 함수 - Rust의 XSalsa20-Poly1305 (machine UUID 기반 키) 사용
-  // 해독이 사실상 불가능한 보안 암호화
-  String _encryptPassword(String password) {
-    if (password.isEmpty) return '';
-    return bind.mainGetCommonSync(key: 'encrypt-conn-pwd:$password');
-  }
-
-  // 복호화 함수 - Rust의 password_security 모듈 사용
-  // 레거시 XOR+Base64 암호도 하위호환 지원
-  String _decryptPassword(String encrypted) {
-    if (encrypted.isEmpty) return '';
-    return bind.mainGetCommonSync(key: 'decrypt-conn-pwd:$encrypted');
+  // The host owns credentials. UI lists contain metadata only; missing a
+  // password on save means keep the existing credential unchanged.
+  Future<String> _registeredUsersRequest([String? value]) async {
+    final result = jsonDecode(await bind.mainGetCommon(
+      key: value == null ? 'credential-users:get' : 'credential-users:set:$value',
+    )) as Map<String, dynamic>;
+    if (result['error'] != null) throw StateError(result['error'].toString());
+    _registeredUsersRevision = result['revision'] as String;
+    return result['value'] as String;
   }
 
   Future<void> _loadRegisteredUsers() async {
     try {
-      // 로컬 옵션에서 원격자 목록 로드
-      final saved = isLinux
-          ? await _linuxRegisteredUsers()
-          : bind.mainGetLocalOption(key: 'registered_remote_users');
+      final saved = await _registeredUsersRequest();
       if (!mounted) return;
-      if (saved.isNotEmpty) {
-        final List<dynamic> decoded = jsonDecode(saved);
-        bool needsMigration = false;
-        registeredUsers = decoded.map((e) {
-          final user = Map<String, String>.from(e);
-          // 암호 복호화
-          if (user['connectionPassword'] != null &&
-              user['connectionPassword']!.isNotEmpty) {
-            final encrypted = user['connectionPassword']!;
-            // "00"으로 시작하지 않으면 레거시 암호 → 마이그레이션 필요
-            if (!encrypted.startsWith('00')) {
-              needsMigration = true;
-            }
-            user['connectionPassword'] = _decryptPassword(encrypted);
-          }
-          return user;
-        }).toList();
-        setState(() {});
-
-        // 레거시 암호가 있으면 새 방식으로 재암호화하여 저장
-        if (needsMigration) {
-          debugPrint('[Security] 레거시 암호를 XSalsa20-Poly1305로 마이그레이션 합니다');
-          await _saveRegisteredUsers();
-        }
-      }
-    } catch (e) {
-      debugPrint('Failed to load registered users: $e');
-      if (isLinux) {
-        showToast('등록된 원격자 정보를 불러오지 못했습니다. MDesk 서비스를 확인해 주세요.');
-      }
+      registeredUsers = (jsonDecode(saved) as List)
+          .map((e) => Map<String, String>.from(e)).toList();
+      setState(() {});
+    } catch (_) {
+      showToast('등록된 원격자 정보를 불러오지 못했습니다. MDesk 서비스를 확인해 주세요.');
     }
-  }
-
-  Future<String> _linuxRegisteredUsers([String? value]) async {
-    final result = jsonDecode(await bind.mainGetCommon(
-      key: value == null
-          ? 'linux-registered-users:get'
-          : 'linux-registered-users:set:$value',
-    )) as Map<String, dynamic>;
-    if (result['error'] != null) {
-      throw StateError(result['error'].toString());
-    }
-    return result['value'] as String;
   }
 
   Future<bool> _saveRegisteredUsers() async {
     try {
-      // 저장 전 암호 암호화
-      final encryptedUsers = registeredUsers.map((u) {
-        final user = Map<String, String>.from(u);
-        if (user['connectionPassword'] != null) {
-          user['connectionPassword'] =
-              _encryptPassword(user['connectionPassword']!);
-        }
-        return user;
-      }).toList();
-
-      if (isLinux) {
-        await _linuxRegisteredUsers(jsonEncode(encryptedUsers));
-      } else {
-        await bind.mainSetLocalOption(
-          key: 'registered_remote_users',
-          value: jsonEncode(encryptedUsers),
-        );
-      }
+      final saved = await _registeredUsersRequest(jsonEncode({
+        'revision': _registeredUsersRevision,
+        'users': registeredUsers,
+      }));
+      registeredUsers = (jsonDecode(saved) as List)
+          .map((e) => Map<String, String>.from(e)).toList();
       return true;
-    } catch (e) {
-      debugPrint('Failed to save registered users: $e');
-      showToast('원격자 정보를 저장하지 못했습니다. MDesk 서비스를 확인해 주세요.');
+    } catch (_) {
+      showToast('저장 결과를 확인하지 못했습니다. 설정 화면을 다시 열고 MDesk 서비스를 확인해 주세요.');
       return false;
     }
   }
@@ -1106,14 +1054,16 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
 
   Widget remoteDeviceRegistration(BuildContext context) {
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
             // 등록된 사용자 목록 표시
             ...registeredUsers
                 .map((user) => Container(
-                      margin: EdgeInsets.only(right: 8),
                       padding:
                           EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                       decoration: BoxDecoration(
@@ -1126,9 +1076,16 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
                         children: [
                           Icon(Icons.person, size: 16, color: Colors.blue),
                           SizedBox(width: 4),
-                          Text(
-                            user['id'] ?? user['name'] ?? '',
-                            style: TextStyle(color: Colors.blue),
+                          Flexible(
+                            child: Tooltip(
+                              message: user['id'] ?? user['name'] ?? '',
+                              child: Text(
+                                user['id'] ?? user['name'] ?? '',
+                                style: TextStyle(color: Colors.blue),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
                           ),
                           SizedBox(width: 4),
                           InkWell(

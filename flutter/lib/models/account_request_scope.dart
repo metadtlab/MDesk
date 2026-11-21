@@ -3,21 +3,29 @@
 class AccountRequestScope {
   String _userName = '';
   String _userPkid = '';
+  int _loginRevision = 0;
   int _generation = 0;
 
   int get generation => _generation;
 
-  bool update(String userName, String userPkid) {
-    if (_userName == userName && _userPkid == userPkid) return false;
+  bool update(String userName, String userPkid, {int loginRevision = 0}) {
+    if (_userName == userName &&
+        _userPkid == userPkid &&
+        _loginRevision == loginRevision) {
+      return false;
+    }
     _userName = userName;
     _userPkid = userPkid;
+    _loginRevision = loginRevision;
     _generation++;
     return true;
   }
 
-  bool accepts(int generation, String userName, String userPkid) =>
+  bool accepts(int generation, String userName, String userPkid,
+          {int loginRevision = 0}) =>
       userName.isNotEmpty &&
       generation == _generation &&
       userName == _userName &&
-      userPkid == _userPkid;
+      userPkid == _userPkid &&
+      loginRevision == _loginRevision;
 }

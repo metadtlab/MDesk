@@ -1991,8 +1991,8 @@ pub fn session_get_conn_session_id(session_id: SessionID) -> SyncReturn<String> 
 
 pub fn session_alternative_codecs(session_id: SessionID) -> String {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        let (vp8, av1, h264, h265) = session.alternative_codecs();
-        let msg = HashMap::from([("vp8", vp8), ("av1", av1), ("h264", h264), ("h265", h265)]);
+        let (vp8, av1, h264, h265, pyrowave) = session.alternative_codecs();
+        let msg = HashMap::from([("vp8", vp8), ("av1", av1), ("h264", h264), ("h265", h265), ("pyrowave", pyrowave)]);
         serde_json::ser::to_string(&msg).unwrap_or("".to_owned())
     } else {
         String::new()
@@ -2474,9 +2474,9 @@ pub fn is_preset_password() -> bool {
         .get("password")
         .map_or(false, |p| {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            return p == &crate::ipc::get_permanent_password();
+            return hbb_common::credentials::verify_password(&crate::ipc::get_permanent_password(), p.as_bytes());
             #[cfg(any(target_os = "android", target_os = "ios"))]
-            return p == &config::Config::get_permanent_password();
+            return hbb_common::credentials::verify_password(&config::Config::get_permanent_password(), p.as_bytes());
         })
 }
 
@@ -2784,6 +2784,18 @@ pub fn main_get_printer_names() -> SyncReturn<String> {
 }
 
 pub fn main_get_common(key: String) -> String {
+    if key == "credential-users:get" {
+        return crate::host_credentials::registered(None);
+    }
+    if let Some(value) = key.strip_prefix("credential-users:set:") {
+        return crate::host_credentials::registered(Some(value));
+    }
+    if let Some(value) = key.strip_prefix("credential-permanent:set:") {
+        return crate::host_credentials::permanent_set(value);
+    }
+    if let Some(value) = key.strip_prefix("credential-permanent:check:") {
+        return crate::host_credentials::permanent_check(value).to_string();
+    }
     #[cfg(target_os = "linux")]
     {
         if key == "linux-registered-users:get" {
@@ -2849,11 +2861,8 @@ pub fn main_get_common(key: String) -> String {
             let password = key.replacen("encrypt-conn-pwd:", "", 1);
             hbb_common::password_security::encrypt_str_or_original(&password, "00", 128)
         } else if key.starts_with("decrypt-conn-pwd:") {
-            // 암호화된 연결 암호를 복호화
-            let encrypted = key.replacen("decrypt-conn-pwd:", "", 1);
-            let (decrypted, _success, _) =
-                hbb_common::password_security::decrypt_str_or_original(&encrypted, "00");
-            decrypted
+            // Retired UI operation. Migration is performed inside the host.
+            String::new()
         } else {
             "".to_owned()
         }

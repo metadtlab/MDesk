@@ -177,7 +177,16 @@ mod windows {
     }
 
     fn emit(conn: i32, frame: Frame) -> ResultType<()> {
-        send_data(conn, ClipboardFile::FileStream(frame)).map_err(|e| anyhow!(e))
+        let message = ClipboardFile::FileStream(frame);
+        let summary = message.diagnostic_summary();
+        if let Some(summary) = &summary {
+            hbb_common::log::info!("[ClipboardFile] stage=stream.send conn={} {}", conn, summary);
+        }
+        let result = send_data(conn, message).map_err(|e| anyhow!(e));
+        if result.is_err() {
+            hbb_common::log::warn!("[ClipboardFile] stage=stream.send_failed conn={} summary={:?}", conn, summary);
+        }
+        result
     }
     pub fn reject(conn: i32, clip: &ClipboardFile) {
         if let ClipboardFile::FileStream(f) = clip {
@@ -287,6 +296,7 @@ mod windows {
         timeout: Duration,
     ) -> ResultType<Vec<u8>> {
         let id = hbb_common::rand::random::<u64>().max(1);
+        let started = Instant::now();
         let waiting = Arc::new((
             Mutex::new(Metadata {
                 generation,
@@ -302,6 +312,8 @@ mod windows {
             }
             state.metadata.insert((conn, id), waiting.clone());
         }
+        hbb_common::log::info!("[ClipboardFile] stage=metadata.wait.begin conn={} generation={} request={} format={} timeout_ms={}",
+            conn, generation, id, format, timeout.as_millis());
         let sent = emit(
             conn,
             Frame {
@@ -312,21 +324,31 @@ mod windows {
                 ..Default::default()
             },
         );
+        let outcome;
         let result = if sent.is_ok() {
             let (mut guard, _) = waiting
                 .1
                 .wait_timeout_while(waiting.0.lock().unwrap(), timeout, |s| s.result.is_none())
                 .unwrap();
+            outcome = match &guard.result {
+                Some(Ok(_)) => "received",
+                Some(Err(_)) => "remote_error_or_disconnect",
+                None => "timeout",
+            };
             guard
                 .result
                 .take()
                 .unwrap_or(Err(()))
                 .map_err(|_| anyhow!("clipboard metadata failed or timed out"))
         } else {
+            outcome = "send_failed";
             Err(anyhow!("clipboard metadata send failed"))
         };
         STATE.lock().unwrap().metadata.remove(&(conn, id));
+        hbb_common::log::info!("[ClipboardFile] stage=metadata.wait.end conn={} generation={} request={} format={} outcome={} bytes={} elapsed_ms={}",
+            conn, generation, id, format, outcome, result.as_ref().map(|data| data.len()).unwrap_or(0), started.elapsed().as_millis());
         if result.is_err() {
+            hbb_common::log::warn!("[ClipboardFile] stage=metadata.wait.failed conn={} generation={} request={} outcome={}", conn, generation, id, outcome);
             let _ = emit(
                 conn,
                 Frame {
@@ -388,13 +410,16 @@ mod windows {
         let result = std::thread::Builder::new()
             .name("clipboard-file-send".into())
             .spawn(move || {
+                let started = Instant::now();
                 let run = || -> ResultType<()> {
                     // A network-backed local path may block on open. Keep that off
                     // the clipboard dispatcher and outside the global state lock.
                     if window.0.lock().unwrap().cancelled {
                         bail!("clipboard stream cancelled");
                     }
+                    hbb_common::log::info!("[ClipboardFile] stage=source.file_open.begin conn={} generation={} request={} index={}", conn, f.generation, f.request_id, f.index);
                     let file = hbb_common::fs::open_file_for_read(&path)?;
+                    hbb_common::log::info!("[ClipboardFile] stage=source.file_open.end conn={} request={} elapsed_ms={}", conn, f.request_id, started.elapsed().as_millis());
                     let audit_path = path.to_string_lossy().to_string();
                     let metadata = file.metadata()?;
                     if !metadata.is_file() || metadata.len() != f.size {
@@ -473,7 +498,13 @@ mod windows {
                         )
                     })
                 };
-                if let Err(e) = run() {
+                let result = run();
+                {
+                    let window = window.0.lock().unwrap();
+                    hbb_common::log::info!("[ClipboardFile] stage=source.stream.end conn={} generation={} request={} index={} ok={} sent={} acknowledged={} cancelled={} elapsed_ms={}",
+                        conn, f.generation, f.request_id, f.index, result.is_ok(), window.sent, window.acknowledged, window.cancelled, started.elapsed().as_millis());
+                }
+                if let Err(e) = result {
                     hbb_common::log::debug!("Clipboard stream ended: {}", e);
                     let _ = emit(
                         conn,
@@ -501,6 +532,10 @@ mod windows {
 
     pub fn handle(conn: i32, f: Frame, local_sequence: u32) {
         let key = (conn, f.request_id);
+        if !matches!(f.kind, BLOCK | CREDIT) {
+            hbb_common::log::info!("[ClipboardFile] stage=stream.received conn={} kind={} generation={} request={} index={} offset={} size={} bytes={} seq={}",
+                conn, f.kind, f.generation, f.request_id, f.index, f.offset, f.size, f.data.len(), local_sequence);
+        }
         if f.kind == DESCRIPTORS_RESPONSE || f.kind == ERROR {
             let metadata = STATE.lock().unwrap().metadata.get(&key).cloned();
             if let Some(metadata) = metadata {
@@ -554,6 +589,8 @@ mod windows {
                         return;
                     }
                     if s.accept(&f).is_err() {
+                        hbb_common::log::warn!("[ClipboardFile] stage=stream.response_rejected conn={} request={} kind={} received={} consumed={} offset={} bytes={}",
+                            conn, f.request_id, f.kind, s.received, s.consumed, f.offset, f.data.len());
                         s.failed = true;
                     }
                     wake.notify_all();
@@ -592,6 +629,8 @@ mod windows {
         if let Some(receiver) = receiver {
             let (lock, wake) = &*receiver;
             let mut s = lock.lock().unwrap();
+            hbb_common::log::info!("[ClipboardFile] stage=stream.release conn={} generation={} request={} index={} consumed={} received={} size={} ended={} failed={}",
+                conn, s.frame.generation, id, s.frame.index, s.consumed, s.received, s.frame.size, s.ended, s.failed);
             s.failed = true;
             wake.notify_all();
             let frame = Frame {
@@ -604,6 +643,8 @@ mod windows {
         }
     }
     pub fn disconnect(conn: i32) {
+        crate::platform::windows_source::cancel(conn);
+        hbb_common::log::info!("[ClipboardFile] stage=stream.disconnect conn={}", conn);
         let (receivers, senders) = {
             let mut state = STATE.lock().unwrap();
             state.remote.remove(&conn);
@@ -718,6 +759,8 @@ mod windows {
                 })
                 .unwrap();
             if s.failed || timed.timed_out() || s.chunks.is_empty() {
+                hbb_common::log::warn!("[ClipboardFile] stage=stream.read.failed conn={} generation={} request={} index={} offset={} wanted={} copied={} received={} consumed={} timeout={} failed={} ended={}",
+                    conn, generation, *token, index, offset, wanted, done, s.received, s.consumed, timed.timed_out(), s.failed, s.ended);
                 bail!("clipboard stream interrupted or timed out");
             }
             let front = s.chunks.front().unwrap();
@@ -751,6 +794,8 @@ mod windows {
                 })
                 .unwrap();
             if s.failed || timed.timed_out() {
+                hbb_common::log::warn!("[ClipboardFile] stage=stream.end_wait.failed conn={} generation={} request={} index={} timeout={} failed={} received={} size={}",
+                    conn, generation, *token, index, timed.timed_out(), s.failed, s.received, size);
                 bail!("clipboard stream did not complete");
             }
             drop(s);

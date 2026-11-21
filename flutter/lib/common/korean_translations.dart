@@ -81,6 +81,8 @@ const Map<String, String> koreanTranslations = {
   "Connection Error": "연결 오류",
   "Error": "오류",
   "Reset by the peer": "피어에 의해 초기화",
+  "Windows session switch failed. Please check the MDesk service on the remote computer.":
+      "Windows 세션 전환에 실패했습니다. 원격 PC의 MDesk 서비스 상태를 확인해 주세요.",
   "Connecting...": "연결 중...",
   "Connection in progress. Please wait.": "연결이 진행 중입니다. 기다려 주세요.",
   "Please try 1 minute later": "1분 후에 다시 시도하세요",
@@ -650,6 +652,19 @@ const Map<String, String> koreanTranslations = {
       "ID, 직접 IP 또는 포트가 있는 도메인 (<domain>:<port>)을 입력할 수 있습니다.\n다른 서버에 있는 장치에 액세스하려면 서버 주소 (<id>@<server_address>?key=<key_value>)를 추가하세요. 예를들어 \n9123456234@192.168.16.1:21117?key=5Qbwsde3unUcJBtrx9ZkvUmwFNoExHzpryHuPUdqlWM=.\n공용 서버의 장치에 액세스하려면 \"<id>@public\"을 입력하세요. 공용 서버에서는 키가 필요하지 않습니다.\n\n첫 번째 연결에서 릴레이 연결을 강제로 사용하려면 ID 끝에 \"/r\"을 추가합니다, 예를들면 \"9123456234/r\".",
   "privacy_mode_impl_mag_tip": "모드 1",
   "privacy_mode_impl_virtual_display_tip": "모드 2",
+  "privacy_mode_help":
+      "원격 PC 앞에 있는 사람이 작업 화면을 볼 수 없도록 가립니다.\n접속한 사용자는 계속 화면을 보며 조작할 수 있습니다.",
+  "privacy_mode_1_help":
+      "모드 1: 화면 가리기\n원격 PC의 화면을 가림막으로 덮고 원격 조작은 유지합니다.\n화면 보호 구성요소는 MDesk 설치 패키지에 포함됩니다.",
+  "privacy_mode_2_help":
+      "모드 2: 가상 모니터 사용\n원격 PC의 실제 모니터 출력을 끄고 가상 화면으로 작업합니다.\n원격 PC에 MDesk 설치 및 서비스 실행, 가상 디스플레이 드라이버가 필요합니다.",
+  "privacy_mode_setup_title": "원격 PC의 화면 보호 기능 설정",
+  "privacy_mode_component_setup":
+      "원격 PC에 화면 보호 구성요소가 없습니다.\n\n1. 아래에서 설치 링크를 복사합니다.\n2. 원격 PC의 브라우저에 붙여넣어 MDesk 설치 파일을 다운로드합니다.\n3. 원격 PC에서 설치 또는 재설치한 뒤 다시 연결해 모드 1을 켜세요.\n\n화면 보호 구성요소는 설치 패키지에 함께 포함됩니다. 설치 중에는 원격 연결이 끊길 수 있습니다.",
+  "privacy_mode_driver_setup":
+      "원격 PC의 가상 디스플레이 드라이버를 설치하지 못했습니다.\n\n원격 PC에 MDesk를 설치하고 서비스가 실행 중인지 확인해 주세요. 필요한 경우 아래 링크로 재설치할 수 있습니다.\n\nWindows 10 버전 2004 이상에서 모드 2를 다시 켜면 드라이버 설치를 재시도합니다. 설치 중에는 원격 연결이 끊길 수 있습니다.",
+  "privacy_mode_copy_installer": "설치 링크 복사",
+  "privacy_mode_installer_copied": "설치 링크를 복사했습니다. 원격 PC의 브라우저에 붙여넣으세요.",
   "Enter privacy mode": "개인정보 보호 모드 시작",
   "Exit privacy mode": "개인정보 보호 모드 종료",
   "idd_not_support_under_win10_2004_tip":

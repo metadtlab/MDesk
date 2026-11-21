@@ -1,4 +1,5 @@
 use super::{CursorData, ResultType};
+pub mod service_handover;
 use crate::{
     common::PORTABLE_APPNAME_RUNTIME_ENV_KEY,
     custom_server::*,
@@ -120,7 +121,7 @@ pub const SET_FOREGROUND_WINDOW: &'static str = "SET_FOREGROUND_WINDOW";
 const REG_NAME_INSTALL_DESKTOPSHORTCUTS: &str = "DESKTOPSHORTCUTS";
 const REG_NAME_INSTALL_STARTMENUSHORTCUTS: &str = "STARTMENUSHORTCUTS";
 pub const REG_NAME_INSTALL_PRINTER: &str = "PRINTER";
-const EXPLORER_SEND_MENU_KEY: &str = "MDeskSendToController";
+fn explorer_send_menu_key() -> &'static str { if crate::common::is_mdeskmini_process() { "MDeskMiniSendToController" } else { "MDeskSendToController" } }
 const EXPLORER_SEND_MENU_TEXT: &str =
     "\u{c6d0}\u{aca9}\u{c790}\u{c5d0}\u{ac8c} \u{d30c}\u{c77c}\u{c804}\u{c1a1}";
 const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
@@ -193,7 +194,7 @@ pub fn register_explorer_send_to_controller_menu() -> io::Result<()> {
     // explicit-selection verbs.
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let background_key =
-        format!("Software\\Classes\\Directory\\Background\\shell\\{EXPLORER_SEND_MENU_KEY}");
+        format!("Software\\Classes\\Directory\\Background\\shell\\{}", explorer_send_menu_key());
     match hkcu.delete_subkey_all(&background_key) {
         Ok(_) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -212,11 +213,11 @@ fn explorer_direct_send_menu_entries(exe: &str) -> [(String, String); 2] {
     let command = format!("\"{exe}\" --send-to-controller \"%1\" --select");
     [
         (
-            format!("Software\\Classes\\*\\shell\\{EXPLORER_SEND_MENU_KEY}"),
+            format!("Software\\Classes\\*\\shell\\{}", explorer_send_menu_key()),
             command.clone(),
         ),
         (
-            format!("Software\\Classes\\Directory\\shell\\{EXPLORER_SEND_MENU_KEY}"),
+            format!("Software\\Classes\\Directory\\shell\\{}", explorer_send_menu_key()),
             command,
         ),
     ]
@@ -236,9 +237,9 @@ fn register_explorer_send_menu_key(key_path: &str, icon: &str, command: &str) ->
 pub fn unregister_explorer_send_to_controller_menu() {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     for key_path in [
-        format!("Software\\Classes\\*\\shell\\{EXPLORER_SEND_MENU_KEY}"),
-        format!("Software\\Classes\\Directory\\shell\\{EXPLORER_SEND_MENU_KEY}"),
-        format!("Software\\Classes\\Directory\\Background\\shell\\{EXPLORER_SEND_MENU_KEY}"),
+        format!("Software\\Classes\\*\\shell\\{}", explorer_send_menu_key()),
+        format!("Software\\Classes\\Directory\\shell\\{}", explorer_send_menu_key()),
+        format!("Software\\Classes\\Directory\\Background\\shell\\{}", explorer_send_menu_key()),
     ] {
         match hkcu.delete_subkey_all(&key_path) {
             Ok(_) => {}
@@ -879,7 +880,32 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                                 send_sas();
                             }
                             ipc::Data::UserSid(usid) => {
-                                if let Some(usid) = usid {
+                                let accepted = usid.filter(|sid| {
+                                    is_share_rdp()
+                                        && get_available_sessions(false)
+                                            .iter()
+                                            .any(|session| session.sid == *sid)
+                                });
+                                // Acknowledge on the already-authorized pipe before
+                                // launch_server closes the requesting server process.
+                                // No acknowledgement means no handoff is performed.
+                                match timeout(
+                                    1000,
+                                    stream.send(&ipc::Data::UserSid(accepted)),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    result => {
+                                        log::warn!("Windows session acknowledgement failed: {:?}", result);
+                                        continue;
+                                    }
+                                }
+                                if accepted.is_none() {
+                                    log::warn!("Rejected unavailable Windows session: {:?}", usid);
+                                    continue;
+                                }
+                                if let Some(usid) = accepted {
                                     if session_id != usid {
                                         log::info!(
                                             "session changed from {} to {}",
@@ -1027,7 +1053,21 @@ pub fn run_exe_in_session(
     session_id: DWORD,
     show: bool,
 ) -> ResultType<Option<std::process::Child>> {
-    use std::os::windows::ffi::OsStrExt;
+    // These callers launch a detached process. Close our process handle.
+    launch_user_process(exe, arg, session_id, show)?;
+    Ok(None)
+}
+
+pub(crate) fn launch_user_process(
+    exe: &str,
+    arg: Vec<&str>,
+    session_id: DWORD,
+    show: bool,
+) -> ResultType<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{FromRawHandle, OwnedHandle},
+    };
     let cmd = format!("\"{}\" {}", exe, arg.join(" "),);
     let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
         .encode_wide()
@@ -1060,7 +1100,8 @@ pub fn run_exe_in_session(
             io::Error::last_os_error()
         );
     }
-    Ok(None)
+    // LaunchProcessWin transfers pi.hProcess to us and closes pi.hThread.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h.cast()) })
 }
 
 #[tokio::main(flavor = "current_thread")]

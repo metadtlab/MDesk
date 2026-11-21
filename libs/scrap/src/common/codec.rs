@@ -5,6 +5,9 @@ use std::{
     time::Instant,
 };
 
+use super::codec_policy::{auto_codec, AutoCodecCapabilities};
+pub use super::codec_policy::{Quality, BR_BALANCED, BR_BEST, BR_SPEED};
+
 #[cfg(feature = "hwcodec")]
 use crate::hwcodec::*;
 #[cfg(feature = "mediacodec")]
@@ -40,12 +43,41 @@ use hbb_common::{
 
 lazy_static::lazy_static! {
     static ref PEER_DECODINGS: Arc<Mutex<HashMap<i32, SupportedDecoding>>> = Default::default();
-    static ref ENCODE_CODEC_FORMAT: Arc<Mutex<CodecFormat>> = Arc::new(Mutex::new(CodecFormat::VP9));
+    static ref ENCODER_SELECTION: Mutex<EncoderSelection> = Mutex::new(EncoderSelection::Codec(CodecFormat::VP9));
     static ref THREAD_LOG_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     static ref USABLE_ENCODING: Arc<Mutex<Option<SupportedEncoding>>> = Arc::new(Mutex::new(None));
 }
 
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
+
+#[cfg(windows)]
+static REGIONS_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static REGIONS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn all_request_regions(peers: &HashMap<i32, SupportedDecoding>) -> bool {
+    !peers.is_empty() && peers.values().all(|peer| peer.request_desktop_regions)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn desktop_regions_require_every_connected_viewer_to_opt_in() {
+    let mut peers = HashMap::new();
+    assert!(!all_request_regions(&peers));
+    let opted_in = SupportedDecoding {
+        request_desktop_regions: true,
+        ..Default::default()
+    };
+    peers.insert(1, opted_in.clone());
+    assert!(all_request_regions(&peers));
+    peers.insert(2, SupportedDecoding::default());
+    assert!(!all_request_regions(&peers));
+    peers.insert(2, opted_in);
+    assert!(all_request_regions(&peers));
+    peers.get_mut(&1).unwrap().request_desktop_regions = false;
+    assert!(!all_request_regions(&peers));
+}
 
 // A host can forbid GPU codecs for this process before starting any workers.
 // This does not change saved preferences or the default behavior of other hosts.
@@ -62,12 +94,35 @@ pub fn hardware_codec_allowed_for_process() -> bool {
 
 #[derive(Debug, Clone)]
 pub enum EncoderCfg {
+    #[cfg(windows)]
+    DesktopRegions,
+    #[cfg(all(windows, feature = "vram"))]
+    PyroWave {
+        width: usize,
+        height: usize,
+        quality: f32,
+    },
     VPX(VpxEncoderConfig),
     AOM(AomEncoderConfig),
     #[cfg(feature = "hwcodec")]
     HWRAM(HwRamEncoderConfig),
     #[cfg(feature = "vram")]
     VRAM(VRamEncoderConfig),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EncoderSelection {
+    Codec(CodecFormat),
+    GpuAv1,
+}
+
+impl EncoderSelection {
+    pub fn format(self) -> CodecFormat {
+        match self {
+            Self::GpuAv1 => CodecFormat::AV1,
+            Self::Codec(format) => format,
+        }
+    }
 }
 
 pub trait EncoderApi {
@@ -114,6 +169,9 @@ impl DerefMut for Encoder {
 }
 
 pub struct Decoder {
+    desktop_regions: crate::desktop_regions::RegionDecoder,
+    #[cfg(all(windows, feature = "vram"))]
+    pyrowave: Option<crate::pyrowave::PyroDecoder>,
     vp8: Option<VpxDecoder>,
     vp9: Option<VpxDecoder>,
     av1: Option<AomDecoder>,
@@ -144,9 +202,34 @@ pub enum EncodingUpdate {
 }
 
 impl Encoder {
+    #[cfg(windows)]
+    pub fn desktop_regions_requested() -> bool {
+        REGIONS_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+            && !REGIONS_FAILED.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub fn disable_desktop_regions() {
+        REGIONS_FAILED.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn new(config: EncoderCfg, i444: bool) -> ResultType<Encoder> {
         log::info!("new encoder: {config:?}, i444: {i444}");
         match config {
+            #[cfg(windows)]
+            EncoderCfg::DesktopRegions => Ok(Encoder {
+                codec: Box::new(crate::desktop_regions::RegionSender::new(config, false)?),
+            }),
+            #[cfg(all(windows, feature = "vram"))]
+            EncoderCfg::PyroWave { .. } => {
+                let codec = crate::pyrowave::PyroEncoder::new(config, false).map_err(|e| {
+                    crate::pyrowave::disable();
+                    e
+                })?;
+                Ok(Encoder {
+                    codec: Box::new(codec),
+                })
+            }
             EncoderCfg::VPX(_) => Ok(Encoder {
                 codec: Box::new(VpxEncoder::new(config, i444)?),
             }),
@@ -162,19 +245,20 @@ impl Encoder {
                 Err(e) => {
                     log::error!("new hw encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(false, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
                     Err(e)
                 }
             },
             #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => match VRamEncoder::new(config, i444) {
+            EncoderCfg::VRAM(ref vram) => match VRamEncoder::new(config.clone(), i444) {
                 Ok(tex) => Ok(Encoder {
                     codec: Box::new(tex),
                 }),
                 Err(e) => {
-                    log::error!("new vram encoder failed: {e:?}, clear config");
-                    HwCodecConfig::clear(true, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                    log::error!(
+                        "new vram encoder failed: {e:?}, disabling {:?}",
+                        vram.feature
+                    );
+                    VRamEncoder::disable_feature(&vram.feature);
                     Err(e)
                 }
             },
@@ -190,6 +274,12 @@ impl Encoder {
             }
             EncodingUpdate::Remove(id) => {
                 decodings.remove(&id);
+                #[cfg(feature = "vram")]
+                if decodings.is_empty() {
+                    VRamEncoder::reset_av1_failures();
+                    #[cfg(windows)]
+                    crate::pyrowave::reset_failure();
+                }
             }
             EncodingUpdate::NewOnlyVP9(id) => {
                 decodings.insert(
@@ -202,11 +292,27 @@ impl Encoder {
             }
             EncodingUpdate::Check => {}
         }
+        #[cfg(windows)]
+        {
+            let requested = all_request_regions(&decodings);
+            REGIONS_REQUESTED.store(requested, std::sync::atomic::Ordering::Release);
+            if !requested {
+                REGIONS_FAILED.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
 
         let vp8_useable = decodings.len() > 0 && decodings.iter().all(|(_, s)| s.ability_vp8 > 0);
         let av1_useable = decodings.len() > 0
             && decodings.iter().all(|(_, s)| s.ability_av1 > 0)
             && !disable_av1();
+        let prefer_i444 = !decodings.is_empty()
+            && decodings
+                .values()
+                .all(|d| d.prefer_chroma == Chroma::I444.into());
+        let pyrowave_usable = !prefer_i444
+            && !decodings.is_empty()
+            && decodings.values().all(|d| d.ability_pyrowave > 0)
+            && Self::pyrowave_available(true);
         let _all_support_h264_decoding =
             decodings.len() > 0 && decodings.iter().all(|(_, s)| s.ability_h264 > 0);
         let _all_support_h265_decoding =
@@ -247,11 +353,11 @@ impl Encoder {
             _all_support_h264_decoding && (h264vram_encoding || h264hw_encoding.is_some());
         let h265_useable =
             _all_support_h265_decoding && (h265vram_encoding || h265hw_encoding.is_some());
-        let mut format = ENCODE_CODEC_FORMAT.lock().unwrap();
         let preferences: Vec<_> = decodings
             .iter()
             .filter(|(_, s)| {
                 s.prefer == PreferCodec::VP9.into()
+                    || s.prefer == PreferCodec::PyroWave.into()
                     || s.prefer == PreferCodec::VP8.into() && vp8_useable
                     || s.prefer == PreferCodec::AV1.into() && av1_useable
                     || s.prefer == PreferCodec::H264.into() && h264_useable
@@ -262,6 +368,7 @@ impl Encoder {
         *USABLE_ENCODING.lock().unwrap() = Some(SupportedEncoding {
             vp8: vp8_useable,
             av1: av1_useable,
+            pyrowave: pyrowave_usable,
             h264: h264_useable,
             h265: h265_useable,
             ..Default::default()
@@ -281,31 +388,34 @@ impl Encoder {
             .unwrap_or((PreferCodec::Auto.into(), 0));
         let preference = most_frequent.enum_value_or(PreferCodec::Auto);
 
-        // auto: h265 > h264 > av1/vp9/vp8
         let av1_test = Config::get_option(hbb_common::config::keys::OPTION_AV1_TEST) != "N";
-        let mut auto_codec = if av1_useable && av1_test {
-            CodecFormat::AV1
-        } else {
-            CodecFormat::VP9
-        };
-        if h264_useable {
-            auto_codec = CodecFormat::H264;
-        }
-        if h265_useable {
-            auto_codec = CodecFormat::H265;
-        }
-        if auto_codec == CodecFormat::VP9 || auto_codec == CodecFormat::AV1 {
-            let mut system = System::new();
-            system.refresh_memory();
-            if vp8_useable && system.total_memory() <= 4 * 1024 * 1024 * 1024 {
-                // 4 Gb
-                auto_codec = CodecFormat::VP8
-            }
-        }
+        #[cfg(all(windows, feature = "vram"))]
+        let gpu_av1 = av1_useable
+            && enable_vram_option(true)
+            && !VRamEncoder::available(CodecFormat::AV1).is_empty();
+        #[cfg(not(all(windows, feature = "vram")))]
+        let gpu_av1 = false;
+        let mut system = System::new();
+        system.refresh_memory();
+        let auto_codec = auto_codec(AutoCodecCapabilities {
+            desktop: !cfg!(any(target_os = "android", target_os = "ios")),
+            windows_gpu_av1: cfg!(windows).then_some(gpu_av1),
+            vp8: vp8_useable,
+            // The legacy AV1 benchmark measures libaom, not NVENC.
+            av1: av1_useable && (cfg!(windows) || av1_test),
+            h264: h264_useable,
+            h265: h265_useable,
+            low_memory: system.total_memory() <= 4 * 1024 * 1024 * 1024,
+            prefer_i444,
+        });
 
-        *format = match preference {
+        let format = match preference {
+            PreferCodec::PyroWave if pyrowave_usable => CodecFormat::PyroWave,
+            PreferCodec::PyroWave => CodecFormat::VP9,
             PreferCodec::VP8 => CodecFormat::VP8,
             PreferCodec::VP9 => CodecFormat::VP9,
+            #[cfg(all(windows, feature = "vram"))]
+            PreferCodec::AV1 if VRamEncoder::av1_failed() => CodecFormat::VP9,
             PreferCodec::AV1 => CodecFormat::AV1,
             PreferCodec::H264 => {
                 if h264vram_encoding || h264hw_encoding.is_some() {
@@ -323,6 +433,12 @@ impl Encoder {
             }
             PreferCodec::Auto => auto_codec,
         };
+        let selection = if gpu_av1 && !prefer_i444 && format == CodecFormat::AV1 {
+            EncoderSelection::GpuAv1
+        } else {
+            EncoderSelection::Codec(format)
+        };
+        *ENCODER_SELECTION.lock().unwrap() = selection;
         if decodings.len() > 0 {
             log::info!(
                 "usable: vp8={vp8_useable}, av1={av1_useable}, h264={h264_useable}, h265={h265_useable}",
@@ -331,19 +447,39 @@ impl Encoder {
                 "connection count: {}, used preference: {:?}, encoder: {:?}",
                 decodings.len(),
                 preference,
-                *format
+                selection
             )
         }
     }
 
     #[inline]
     pub fn negotiated_codec() -> CodecFormat {
-        ENCODE_CODEC_FORMAT.lock().unwrap().clone()
+        Self::selection().format()
+    }
+
+    pub fn selection() -> EncoderSelection {
+        *ENCODER_SELECTION.lock().unwrap()
+    }
+
+    fn pyrowave_available(_encode: bool) -> bool {
+        #[cfg(all(windows, feature = "vram"))]
+        {
+            if _encode {
+                crate::pyrowave::can_encode()
+            } else {
+                crate::pyrowave::available()
+            }
+        }
+        #[cfg(not(all(windows, feature = "vram")))]
+        {
+            false
+        }
     }
 
     pub fn supported_encoding() -> SupportedEncoding {
         #[allow(unused_mut)]
         let mut encoding = SupportedEncoding {
+            pyrowave: Self::pyrowave_available(true),
             vp8: true,
             av1: !disable_av1(),
             i444: Some(CodecAbility {
@@ -371,8 +507,12 @@ impl Encoder {
         USABLE_ENCODING.lock().unwrap().clone()
     }
 
-    pub fn set_fallback(config: &EncoderCfg) {
+    pub fn set_fallback(expected: EncoderSelection, config: &EncoderCfg) -> EncoderSelection {
         let format = match config {
+            #[cfg(windows)]
+            EncoderCfg::DesktopRegions => return expected,
+            #[cfg(all(windows, feature = "vram"))]
+            EncoderCfg::PyroWave { .. } => CodecFormat::PyroWave,
             EncoderCfg::VPX(vpx) => match vpx.codec {
                 VpxVideoCodecId::VP8 => CodecFormat::VP8,
                 VpxVideoCodecId::VP9 => CodecFormat::VP9,
@@ -395,6 +535,7 @@ impl Encoder {
             }
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(vram) => match vram.feature.data_format {
+                hwcodec::common::DataFormat::AV1 => CodecFormat::AV1,
                 hwcodec::common::DataFormat::H264 => CodecFormat::H264,
                 hwcodec::common::DataFormat::H265 => CodecFormat::H265,
                 _ => {
@@ -402,15 +543,29 @@ impl Encoder {
                         "should not reach here, vram not support {:?}",
                         vram.feature.data_format
                     );
-                    return;
+                    return Self::selection();
                 }
             },
         };
-        let current = ENCODE_CODEC_FORMAT.lock().unwrap().clone();
-        if current != format {
-            log::info!("codec fallback: {:?} -> {:?}", current, format);
-            *ENCODE_CODEC_FORMAT.lock().unwrap() = format;
+        let selection = EncoderSelection::Codec(format);
+        #[cfg(feature = "vram")]
+        let selection = match config {
+            EncoderCfg::VRAM(v)
+                if format == CodecFormat::AV1
+                    && v.feature.data_format == hwcodec::common::DataFormat::AV1 =>
+            {
+                EncoderSelection::GpuAv1
+            }
+            _ => selection,
+        };
+        let mut current = ENCODER_SELECTION.lock().unwrap();
+        // A peer may join while the driver is opening. Preserve its newer
+        // negotiation so the video loop can switch before sending a frame.
+        if *current == expected && *current != selection {
+            log::info!("codec fallback: {:?} -> {:?}", *current, selection);
+            *current = selection;
         }
+        selection
     }
 
     pub fn use_i444(config: &EncoderCfg) -> bool {
@@ -419,6 +574,10 @@ impl Encoder {
             .iter()
             .all(|d| d.1.prefer_chroma == Chroma::I444.into());
         let i444_useable = match config {
+            #[cfg(windows)]
+            EncoderCfg::DesktopRegions => false,
+            #[cfg(all(windows, feature = "vram"))]
+            EncoderCfg::PyroWave { .. } => false,
             EncoderCfg::VPX(vpx) => match vpx.codec {
                 VpxVideoCodecId::VP8 => false,
                 VpxVideoCodecId::VP9 => decodings.iter().all(|d| d.1.i444.vp9),
@@ -444,6 +603,7 @@ impl Decoder {
 
         #[allow(unused_mut)]
         let mut decoding = SupportedDecoding {
+            ability_pyrowave: Encoder::pyrowave_available(false) as i32,
             ability_vp8: 1,
             ability_vp9: 1,
             ability_av1: if disable_av1() { 0 } else { 1 },
@@ -503,6 +663,7 @@ impl Decoder {
                 CodecFormat::VP8 => decoding.ability_vp8 = 0,
                 CodecFormat::VP9 => decoding.ability_vp9 = 0,
                 CodecFormat::AV1 => decoding.ability_av1 = 0,
+                CodecFormat::PyroWave => decoding.ability_pyrowave = 0,
                 CodecFormat::H264 => decoding.ability_h264 = 0,
                 CodecFormat::H265 => decoding.ability_h265 = 0,
                 _ => {}
@@ -523,6 +684,9 @@ impl Decoder {
         let mut valid = false;
 
         match format {
+            CodecFormat::DesktopRegions => valid = true,
+            #[cfg(all(windows, feature = "vram"))]
+            CodecFormat::PyroWave => valid = Encoder::pyrowave_available(false),
             CodecFormat::VP8 => {
                 match VpxDecoder::new(VpxDecoderConfig {
                     codec: VpxVideoCodecId::VP8,
@@ -600,6 +764,8 @@ impl Decoder {
                     valid = h265_media_codec.is_some();
                 }
             }
+            #[cfg(not(all(windows, feature = "vram")))]
+            CodecFormat::PyroWave => {}
             CodecFormat::Unknown => {
                 log::error!("unknown codec format, cannot create decoder");
             }
@@ -610,6 +776,9 @@ impl Decoder {
             log::info!("create {format:?} decoder success");
         }
         Decoder {
+            desktop_regions: Default::default(),
+            #[cfg(all(windows, feature = "vram"))]
+            pyrowave: (valid && format == CodecFormat::PyroWave).then(Default::default),
             vp8,
             vp9,
             av1,
@@ -650,6 +819,20 @@ impl Decoder {
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
         match frame {
+            video_frame::Union::DesktopRegions(update) => {
+                *chroma = Some(Chroma::I444);
+                *_pixelbuffer = true;
+                self.desktop_regions.render(update, rgb)
+            }
+            #[cfg(all(windows, feature = "vram"))]
+            video_frame::Union::Pyrowaves(frames) => {
+                *chroma = Some(Chroma::I420);
+                *_pixelbuffer = true;
+                self.pyrowave
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("PyroWave unavailable"))?
+                    .render(frames, rgb)
+            }
             video_frame::Union::Vp8s(vp8s) => {
                 if let Some(vp8) = &mut self.vp8 {
                     Decoder::handle_vpxs_video_frame(vp8, vp8s, rgb, chroma)
@@ -844,6 +1027,8 @@ impl Decoder {
             PreferCodec::VP9
         } else if codec == "av1" {
             PreferCodec::AV1
+        } else if codec == "pyrowave" {
+            PreferCodec::PyroWave
         } else if codec == "h264" {
             PreferCodec::H264
         } else if codec == "h265" {
@@ -907,42 +1092,6 @@ pub fn enable_directx_capture() -> bool {
 pub fn allow_d3d_render() -> bool {
     use hbb_common::config::keys::OPTION_ALLOW_D3D_RENDER as OPTION;
     option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))
-}
-
-pub const BR_BEST: f32 = 1.5;
-pub const BR_BALANCED: f32 = 0.67;
-pub const BR_SPEED: f32 = 0.5;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Quality {
-    Best,
-    Balanced,
-    Low,
-    Custom(f32),
-}
-
-impl Default for Quality {
-    fn default() -> Self {
-        Self::Balanced
-    }
-}
-
-impl Quality {
-    pub fn is_custom(&self) -> bool {
-        match self {
-            Quality::Custom(_) => true,
-            _ => false,
-        }
-    }
-
-    pub fn ratio(&self) -> f32 {
-        match self {
-            Quality::Best => BR_BEST,
-            Quality::Balanced => BR_BALANCED,
-            Quality::Low => BR_SPEED,
-            Quality::Custom(v) => *v,
-        }
-    }
 }
 
 pub fn base_bitrate(width: u32, height: u32) -> u32 {

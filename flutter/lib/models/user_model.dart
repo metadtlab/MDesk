@@ -12,12 +12,16 @@ import 'package:get/get.dart';
 import 'package:http/http.dart' as flutter_http;
 
 import '../common.dart';
+import '../consts.dart';
 import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'login_session_status.dart';
+import 'login_failure.dart';
+import 'windows_session_lifetime.dart';
 import 'biometric_login.dart';
 import 'platform_model.dart';
 import '../utils/multi_window_manager.dart';
+import '../utils/connection_diagnostics.dart';
 
 bool refreshingUser = false;
 
@@ -26,8 +30,12 @@ enum TokenRefreshResult { success, rejected, unavailable, notConfigured }
 class UserModel {
   final RxString userName = ''.obs;
   final RxBool isAdmin = false.obs;
-  final RxString membershipLevel = 'free'.obs;
+  final RxString membershipLevel = 'none'.obs;
   final RxString networkError = ''.obs;
+  // Windows retains the local account on 401; surface recovery separately from
+  // isLogin so retaining an account is never mistaken for valid credentials.
+  final RxString authenticationError = ''.obs;
+  final RxInt loginRevision = 0.obs;
   final RxString userPkid = ''.obs;
   final RxBool biometricLoginEnabled = false.obs;
   final _biometricLogin = const BiometricLogin();
@@ -37,8 +45,48 @@ class UserModel {
   bool get isBiometricLocked =>
       isMobile && biometricLoginEnabled.value && _biometricRefreshToken == null;
   String get _refreshToken =>
-      _biometricRefreshToken ?? bind.mainGetLocalOption(key: _refreshTokenKey);
+      _biometricRefreshToken ?? _readLocalOption(_refreshTokenKey);
   bool get isLogin => userName.isNotEmpty;
+
+  /// The server's effective subscription overrides a local UI preference.
+  /// Before startup restores the account, use its cached subscription offline.
+  String get _effectiveMembershipLevel {
+    var level = membershipLevel.value;
+    if (!isLogin && level == 'none') {
+      try {
+        final cached = jsonDecode(_readLocalOption('user_info'));
+        if (cached is Map) level = cached['membership_level']?.toString() ?? level;
+      } catch (_) {}
+    }
+    return level.trim().toLowerCase();
+  }
+
+  bool get isAgentOnly => _effectiveMembershipLevel == 'basic_agent';
+
+  bool get hasRemotePlan => const {
+        'free', 'basic', 'basic_agent', 'standard', 'premium', 'enterprise'
+      }.contains(_effectiveMembershipLevel);
+
+  Future<bool> ensureRemoteMembership() async {
+    // Preserve anonymous support workflows; account sessions need a plan.
+    if (!hasLoginSession) return true;
+    if (hasRemotePlan) return true;
+    // A newly assigned plan can activate without restarting the application.
+    await refreshCurrentUser();
+    return hasLoginSession && hasRemotePlan;
+  }
+
+  String userExperienceMode(String preferredMode) => isAgentOnly
+      ? kUserExperienceModeAgent
+      : normalizeUserExperienceMode(preferredMode);
+
+  // Device registration alone does not create an account session. Saved
+  // credentials/identity still count before startup restores the reactive name.
+  bool get hasLoginSession =>
+      isLogin ||
+      _readLocalOption('access_token').isNotEmpty ||
+      _refreshToken.isNotEmpty ||
+      _readLocalOption('user_info').isNotEmpty;
   WeakReference<FFI> parent;
 
   Timer? _refreshTimer;
@@ -47,6 +95,11 @@ class UserModel {
   final _sessionWrites = LoginSessionWrites();
   DateTime _nextUserRefresh = DateTime.now();
   int _sessionGeneration = 0;
+  final DateTime Function() _now;
+  final String Function(String key) _readLocalOption;
+
+  int? get loginSessionExpiresAtMs =>
+      int.tryParse(_readLocalOption(_sessionExpiresAtKey));
 
   static const _refreshTokenKey = 'refresh_token';
   static const _accessTokenExpiresAtKey = 'access_token_expires_at';
@@ -63,7 +116,11 @@ class UserModel {
         DateTime.now().difference(_lastLoginTime!) < _loginProtectionDuration;
   }
 
-  UserModel(this.parent) {
+  UserModel(this.parent,
+      {DateTime Function()? now, String Function(String key)? readLocalOption})
+      : _now = now ?? DateTime.now,
+        _readLocalOption =
+            readLocalOption ?? ((key) => bind.mainGetLocalOption(key: key)) {
     userName.listen((p0) {
       // When user name becomes empty, show login button
       // When user name becomes non-empty:
@@ -243,8 +300,9 @@ class UserModel {
 
   /// Poll immediately before a new connection as well as while idle.
   Future<bool> checkLoginSession() async {
-    // Temporarily keep Windows accounts signed in across server-side replacement.
-    if (isWindows) return true;
+    // Keep Windows accounts through temporary authentication failures, but
+    // enforce the fixed login deadline even offline and before a connection.
+    if (isWindows) return !await _expireWindowsSessionIfNeeded();
     if (isBiometricLocked) return false;
     if (bind.isDisableAccount()) return true;
     final pending = _sessionStatusFuture;
@@ -256,6 +314,21 @@ class UserModel {
     } finally {
       if (identical(_sessionStatusFuture, request)) _sessionStatusFuture = null;
     }
+  }
+
+  Future<bool> _expireWindowsSessionIfNeeded() async {
+    if (!isWindows ||
+        !hasLoginSession ||
+        !WindowsSessionLifetime.expired(
+            loginSessionExpiresAtMs, _now().millisecondsSinceEpoch)) {
+      return false;
+    }
+    final expiredGeneration = _sessionGeneration + 1;
+    await reset(resetOther: true);
+    if (_sessionGeneration == expiredGeneration) {
+      authenticationError.value = '로그인 유지 기간이 만료되었습니다. 다시 로그인해 주세요.';
+    }
+    return true;
   }
 
   Future<bool> _checkLoginSession() async {
@@ -306,6 +379,8 @@ class UserModel {
 
   Future<void> refreshCurrentUser() async {
     if (isBiometricLocked) return;
+    if (!hasLoginSession) return;
+    if (await _expireWindowsSessionIfNeeded()) return;
     if (bind.isDisableAccount()) return;
     if (refreshingUser) return;
     refreshingUser = true;
@@ -350,6 +425,7 @@ class UserModel {
         return;
       }
       var status = response.statusCode;
+      _authenticationDiagnostic('account.user_info', status: status);
       debugPrint('UserModel: Refresh response status: $status');
       if (status == 401 || status == 400) {
         final recovery = await refreshAccessToken(force: true);
@@ -364,6 +440,7 @@ class UserModel {
           status = response.statusCode;
           debugPrint('UserModel: Refresh retry status: $status');
         } else if (recovery == TokenRefreshResult.unavailable) {
+          _reportRefreshUnavailable();
           networkError.value =
               'Token refresh service is temporarily unavailable';
           return;
@@ -410,7 +487,10 @@ class UserModel {
           }
           await bind.mainSetLocalOption(
               key: 'user_info', value: jsonEncode(user));
-          if (isCurrent()) _parseAndUpdateUser(user);
+          if (isCurrent()) {
+            authenticationError.value = '';
+            _parseAndUpdateUser(user);
+          }
         });
 
         // 기기 등록은 "원격자 등록" 다이얼로그에서만 수행
@@ -459,6 +539,9 @@ class UserModel {
 
   Future<TokenRefreshResult> refreshAccessToken({bool force = false}) async {
     if (isBiometricLocked) return TokenRefreshResult.notConfigured;
+    if (await _expireWindowsSessionIfNeeded()) {
+      return TokenRefreshResult.rejected;
+    }
     final pending = _accessRefreshFuture;
     if (pending != null) return pending;
 
@@ -476,23 +559,52 @@ class UserModel {
   /// Returns true when account state is kept, including Windows authentication
   /// failures. This does not indicate that a failed server request succeeded.
   Future<bool> recoverUnauthorized({bool resetOther = true}) async {
+    if (!hasLoginSession) return false;
+    if (await _expireWindowsSessionIfNeeded()) return false;
     if (isWithinLoginProtection()) return true;
     final generation = _sessionGeneration;
     final result = await refreshAccessToken(force: true);
     if (generation != _sessionGeneration) return isLogin;
-    if (result == TokenRefreshResult.success ||
-        result == TokenRefreshResult.unavailable) {
+    if (result == TokenRefreshResult.success) {
+      authenticationError.value = '';
+      networkError.value = '';
+      return true;
+    }
+    if (result == TokenRefreshResult.unavailable) {
+      _reportRefreshUnavailable();
       return true;
     }
     return !await _resetAfterAuthenticationFailure(resetOther: resetOther);
   }
 
-  /// Windows auto logout is temporarily disabled; explicit reset/logout still
-  /// clears credentials. Other platforms retain automatic authentication cleanup.
+  void reportAuthenticationRequired() {
+    if (!isWindows || !hasLoginSession) return;
+    authenticationError.value = '로그인 인증을 갱신하지 못했습니다. 다시 로그인해 주세요.';
+    networkError.value = authenticationError.value;
+  }
+
+  void _reportRefreshUnavailable() {
+    if (!isWindows || !hasLoginSession) return;
+    authenticationError.value =
+        '인증 갱신 서버에 연결하지 못했습니다. 잠시 후 다시 시도하거나 다시 로그인해 주세요.';
+  }
+
+  void _authenticationDiagnostic(String stage,
+      {String result = '', int? status, bool? automatic}) {
+    if (!isWindows) return;
+    ConnectionDiagnostics.event(stage, fields: {
+      if (result.isNotEmpty) 'result': result,
+      if (status != null) 'status': status,
+      if (automatic != null) 'automatic': automatic,
+    });
+  }
+
+  /// Windows retains the account on authentication errors until its absolute
+  /// deadline. Other platforms retain automatic authentication cleanup.
   Future<bool> _resetAfterAuthenticationFailure(
       {required bool resetOther}) async {
     if (isWindows) {
-      networkError.value = '로그인 인증을 갱신하지 못했습니다. 다시 로그인해 주세요.';
+      reportAuthenticationRequired();
       debugPrint('Windows account retained after authentication failure');
       return false;
     }
@@ -503,12 +615,16 @@ class UserModel {
   Future<TokenRefreshResult> _refreshAccessToken({required bool force}) async {
     final refreshGeneration = _sessionGeneration;
     final refreshToken = _refreshToken;
-    if (refreshToken.isEmpty) return TokenRefreshResult.notConfigured;
+    if (refreshToken.isEmpty) {
+      _authenticationDiagnostic('account.refresh',
+          result: 'refresh_token_missing');
+      return TokenRefreshResult.notConfigured;
+    }
 
-    final sessionExpiresAt =
-        int.tryParse(bind.mainGetLocalOption(key: _sessionExpiresAtKey));
+    final sessionExpiresAt = loginSessionExpiresAtMs;
     if (sessionExpiresAt != null &&
-        DateTime.now().millisecondsSinceEpoch >= sessionExpiresAt) {
+        _now().millisecondsSinceEpoch >= sessionExpiresAt) {
+      _authenticationDiagnostic('account.refresh', result: 'session_expired');
       return TokenRefreshResult.rejected;
     }
     if (!force && !_shouldRefreshAccessToken()) {
@@ -516,6 +632,7 @@ class UserModel {
     }
 
     try {
+      _authenticationDiagnostic('account.refresh.begin', automatic: !force);
       final url = await _accountApiServer();
       final response = await flutter_http
           .post(
@@ -530,6 +647,7 @@ class UserModel {
           .timeout(const Duration(seconds: 10));
 
       if (refreshGeneration != _sessionGeneration) {
+        _authenticationDiagnostic('account.refresh', result: 'stale_response');
         return TokenRefreshResult.rejected;
       }
 
@@ -538,6 +656,8 @@ class UserModel {
         final refreshed = LoginResponse.fromJson(body);
         if ((refreshed.access_token ?? '').isEmpty ||
             (refreshed.refresh_token ?? '').isEmpty) {
+          _authenticationDiagnostic('account.refresh',
+              result: 'incomplete_response', status: response.statusCode);
           return TokenRefreshResult.unavailable;
         }
         if (refreshGeneration != _sessionGeneration) {
@@ -548,11 +668,15 @@ class UserModel {
           return TokenRefreshResult.rejected;
         }
         debugPrint('UserModel: Access token refreshed');
+        _authenticationDiagnostic('account.refresh',
+            result: 'success', status: 200);
         return TokenRefreshResult.success;
       }
       if (response.statusCode == 400 || response.statusCode == 401) {
         final status =
             parseLoginSessionStatus(response.statusCode, response.body);
+        _authenticationDiagnostic('account.refresh',
+            result: 'rejected_${status.name}', status: response.statusCode);
         if (status == LoginSessionStatus.replaced ||
             status == LoginSessionStatus.revoked) {
           await _endRevokedSession(status);
@@ -560,10 +684,23 @@ class UserModel {
         debugPrint('UserModel: Refresh session rejected');
         return TokenRefreshResult.rejected;
       }
+      // A rolled-back server may not implement refresh. Only a subsequent
+      // failed authenticated request requires login; proactive refresh alone
+      // must not invalidate a still-working access token.
+      if (isWindows &&
+          (response.statusCode == 404 || response.statusCode == 405)) {
+        _authenticationDiagnostic('account.refresh',
+            result: 'unsupported', status: response.statusCode);
+        return TokenRefreshResult.notConfigured;
+      }
       debugPrint(
           'UserModel: Refresh service unavailable (${response.statusCode})');
+      _authenticationDiagnostic('account.refresh',
+          result: 'unavailable', status: response.statusCode);
       return TokenRefreshResult.unavailable;
     } catch (e) {
+      _authenticationDiagnostic('account.refresh',
+          result: e is TimeoutException ? 'timeout' : 'request_failed');
       debugPrint('UserModel: Token refresh failed: $e');
       return TokenRefreshResult.unavailable;
     }
@@ -577,15 +714,24 @@ class UserModel {
     });
   }
 
-  Future<void> _storeLoginSession(LoginResponse response) async {
+  Future<void> _storeLoginSession(LoginResponse response,
+      {bool newLogin = false}) async {
     final accessToken = response.access_token ?? '';
     if (accessToken.isEmpty) return;
 
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _now().millisecondsSinceEpoch;
     final accessSeconds = response.expires_in ?? 0;
     final sessionSeconds = response.session_expires_in ?? 0;
-    final sessionExpiresAt =
-        sessionSeconds > 0 ? now + sessionSeconds * 1000 : 0;
+    final sessionExpiresAt = isWindows
+        ? WindowsSessionLifetime.deadline(
+            nowMs: now,
+            serverRemainingSeconds: response.session_expires_in,
+            previousDeadlineMs: newLogin ? null : loginSessionExpiresAtMs,
+            newLogin: newLogin,
+          )
+        : sessionSeconds > 0
+            ? now + sessionSeconds * 1000
+            : 0;
     if (isMobile && biometricLoginEnabled.value) {
       final user = response.user?.toJson() ?? getLocalUserInfo();
       if (user == null ||
@@ -610,8 +756,9 @@ class UserModel {
     );
     await bind.mainSetLocalOption(
       key: _sessionExpiresAtKey,
-      value: sessionSeconds > 0 ? '${now + sessionSeconds * 1000}' : '',
+      value: isWindows || sessionSeconds > 0 ? '$sessionExpiresAt' : '',
     );
+    authenticationError.value = '';
   }
 
   /// Persist credentials before publishing the reactive user state.
@@ -634,7 +781,17 @@ class UserModel {
       final wasBiometric = biometricLoginEnabled.value;
       if (isMobile) await _clearBiometricLogin();
       if (storeSession || (isMobile && wasBiometric)) {
-        await _storeLoginSession(response);
+        await _storeLoginSession(response, newLogin: true);
+      } else if (isWindows) {
+        // OIDC stores its access token in Rust before publishing this response.
+        // It still starts a fresh, bounded login period in the account UI.
+        final deadline = WindowsSessionLifetime.deadline(
+          nowMs: _now().millisecondsSinceEpoch,
+          serverRemainingSeconds: response.session_expires_in,
+          newLogin: true,
+        );
+        await bind.mainSetLocalOption(
+            key: _sessionExpiresAtKey, value: '$deadline');
       }
       if (generation != _sessionGeneration) return;
       final user = response.user;
@@ -642,7 +799,12 @@ class UserModel {
       await bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
       if (generation != _sessionGeneration) return;
       _lastLoginTime = DateTime.now();
+      authenticationError.value = '';
+      networkError.value = '';
       _parseAndUpdateUser(user);
+      // Re-login to the same username must also invalidate pending list reads.
+      loginRevision.value++;
+      _authenticationDiagnostic('account.login', result: 'session_applied');
     });
   }
 
@@ -663,7 +825,7 @@ class UserModel {
     final userInfo = getLocalUserInfo();
     if (userInfo != null) {
       userName.value = userInfo['name'];
-      membershipLevel.value = userInfo['membership_level'] ?? 'free';
+      membershipLevel.value = userInfo['membership_level'] ?? 'none';
       userPkid.value = (userInfo['user_pkid'] ?? '').toString();
     }
   }
@@ -687,10 +849,11 @@ class UserModel {
     await bind.mainSetLocalOption(key: _accessTokenExpiresAtKey, value: '');
     await bind.mainSetLocalOption(key: _sessionExpiresAtKey, value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
+    authenticationError.value = '';
     userName.value = '';
     isAdmin.value = false;
     _lastLoginTime = null;
-    membershipLevel.value = 'free';
+    membershipLevel.value = 'none';
     userPkid.value = '';
     if (resetOther) {
       await gFFI.abModel.reset();
@@ -844,10 +1007,10 @@ class UserModel {
       rethrow;
     }
     if (resp.statusCode != 200) {
-      throw RequestException(resp.statusCode, body['error'] ?? '');
+      throw LoginFailure.fromBody(resp.statusCode, body);
     }
     if (body['error'] != null) {
-      throw RequestException(0, body['error']);
+      throw LoginFailure.fromBody(0, body);
     }
 
     return getLoginResponseFromAuthBody(body);
