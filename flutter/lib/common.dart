@@ -3970,7 +3970,7 @@ Future<void> loadFavPeers() async {
 }
 
 void checkUpdate() {
-  if (!isWeb) {
+  if (!isWeb && !isMacOS) {
     _mdeskUpdateChecker.start();
   }
 }
@@ -4123,6 +4123,7 @@ void _scheduleMDeskAutomaticUpdate(
 Future<bool?> checkMDeskUpdate() => _mdeskUpdateChecker.checkNow();
 
 Future<bool?> _checkMDeskUpdate() async {
+  if (isMacOS) return false;
   try {
     final currentVersion = await bind.mainGetVersion();
     debugPrint('MDesk Update Check: Current version = $currentVersion');

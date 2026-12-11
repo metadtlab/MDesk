@@ -956,7 +956,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   }
 
   Widget buildUpdateNotice(String updateUrl) {
-    if (bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y') {
+    if (isMacOS || bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y') {
       return const SizedBox.shrink();
     }
     final hasDownloadUpdate = updateUrl.isNotEmpty && !isCardClosed;
@@ -1051,7 +1051,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
   Widget buildHelpCards(String updateUrl) {
     // 업데이트는 버전 표시 아래의 작은 알림으로 안내한다.
-    if (updateUrl.isNotEmpty && !isCardClosed) {
+    if (!isMacOS && updateUrl.isNotEmpty && !isCardClosed) {
       return const SizedBox.shrink();
     }
     if (systemError.isNotEmpty) {
