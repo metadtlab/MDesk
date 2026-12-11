@@ -1,6 +1,6 @@
 [package]
 name = "MDesk"
-version = "1.8.2"
+version = "1.8.4"
 authors = ["MDesk <metadtlab@Gmail.com>"]
 edition = "2021"
 build= "build.rs"

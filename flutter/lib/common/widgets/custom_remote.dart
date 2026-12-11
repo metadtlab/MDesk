@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
+import 'package:flutter_hbb/common/widgets/company_approval_wait.dart';
 import 'package:flutter_hbb/common/widgets/root_overlay_control.dart';
 import 'package:get/get.dart';
 import 'package:http/http.dart' as http;
@@ -20,6 +21,7 @@ const String _kLastCertCodeOptionPrefix = 'custom-remote-last-cert-code';
 const String _kLastCertStoredAtOptionPrefix =
     'custom-remote-last-cert-stored-at';
 const String _kLastRemoteIdOptionPrefix = 'custom-remote-last-peer-id';
+const String _kLastCompanySessionOption = 'custom-remote-last-company-session';
 const Duration _kCertDisplayLifetime = Duration(minutes: 5);
 const String _kMdeskMiniAutoConnectPasswordPreset =
     '__MDESKMINI_AUTO_CONNECT_V1__';
@@ -44,6 +46,7 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
   List<Map<String, dynamic>> _devices = []; // 디바이스 목록
   bool _isLoading = false;
   bool _isFetching = false;
+  bool _counselorRequestPending = false;
   String _message = '';
   late AnimationController _blinkController;
   Timer? _autoRefreshTimer; // 자동 새로고침 타이머
@@ -69,6 +72,11 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
   int _certReadinessProgress = 0;
   String _certReadinessMessage = '인증번호 생성을 기다리는 중입니다.';
   String _certReadinessRemoteId = '';
+  int _certRevision = 0;
+  int? _certSessionId;
+  int? _dismissedCertSessionId;
+  String? _companyApprovalKey;
+  String? _lastDispatchedCompanyKey;
 
   @override
   void initState() {
@@ -146,6 +154,13 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
         )
         .replaceAll(' ', '');
     _restoredSessionCacheScope = scope;
+    _certRevision++;
+    _certSessionId = null;
+    _dismissedCertSessionId = null;
+    _companyApprovalKey = null;
+    _lastDispatchedCompanyKey = bind.mainGetLocalOption(
+      key: _scopedLocalOptionKey(_kLastCompanySessionOption),
+    );
     setState(() {
       _certCode = cacheIsFresh ? cachedCertCode : '';
       _expiredCertCode = '';
@@ -261,6 +276,10 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
   }
 
   void _clearDisplayedCertCode({bool markExpired = false}) {
+    _certRevision++;
+    _dismissedCertSessionId = _certSessionId;
+    _certSessionId = null;
+    _companyApprovalKey = null;
     _stopCertStatusRefresh();
     _certDisplayExpiryTimer?.cancel();
     _certDisplayExpiryTimer = null;
@@ -400,7 +419,8 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
 
   // 상담사 목록 조회
   Future<void> _fetchCounselors({bool showLoading = false}) async {
-    if (_isFetching) return;
+    if (_counselorRequestPending) return;
+    _counselorRequestPending = true;
 
     // 초기 로딩 시에만 로딩 인디케이터 표시 (새로고침 시 깜빡임 방지)
     if (showLoading || _counselors.isEmpty) {
@@ -426,6 +446,8 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
 
       debugPrint(
           'Fetch Agents Response: ${response.statusCode} - ${response.body}');
+      if (!mounted || !gFFI.userModel.isLogin ||
+          username != gFFI.userModel.userName.value) return;
 
       // 401 응답 처리 (토큰 무효화)
       if (response.statusCode == 401) {
@@ -475,7 +497,8 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
     } catch (e) {
       debugPrint('Fetch Agents Error: $e');
     } finally {
-      if (_isFetching) {
+      _counselorRequestPending = false;
+      if (mounted && _isFetching) {
         setState(() {
           _isFetching = false;
         });
@@ -598,6 +621,7 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
 
   // 인증번호 생성 API 호출
   Future<void> _generateCertNo() async {
+    _certRevision++;
     setState(() {
       _isCertLoading = true;
       _message = '';
@@ -645,6 +669,10 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
           final generatedCertCode = data['cert_code']?.toString() ?? '';
           final storedAt = DateTime.now().toUtc();
           setState(() {
+            _certRevision++;
+            _certSessionId = int.tryParse(data['session_id']?.toString() ?? '');
+            _companyApprovalKey = null;
+            _dismissedCertSessionId = null;
             _certCode = generatedCertCode;
             _expiredCertCode = '';
             _certReadinessStage = 'issued';
@@ -756,7 +784,9 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
 
   // 인증번호 조회 API 호출
   Future<void> _searchCertNo() async {
-    if (_isSearchingCertStatus) return;
+    if (!mounted || !gFFI.userModel.isLogin || _isSearchingCertStatus || _isCertLoading) return;
+    _restoreRemoteSessionCache();
+    final revision = _certRevision;
     _isSearchingCertStatus = true;
     final diagnosticTimer = Stopwatch()..start();
     var diagnosticResult = 'skipped';
@@ -777,6 +807,7 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
       final body = jsonEncode({
         'customer_id': username,
         'mdesk_id': mdeskId,
+        if (_certSessionId != null) 'session_id': _certSessionId,
       });
 
       debugPrint('CertNo Search Request URL: $url');
@@ -795,6 +826,9 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
 
       diagnosticResult = 'response';
       diagnosticStatus = response.statusCode;
+      if (!mounted || revision != _certRevision || !gFFI.userModel.isLogin ||
+          username != gFFI.userModel.userName.value ||
+          mdeskId != gFFI.serverModel.serverId.text.replaceAll(' ', '')) return;
       debugPrint(
           'CertNo Search Response: ${response.statusCode} - ${response.body}');
 
@@ -816,19 +850,38 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
                 data['progress_message']?.toString().trim() ?? '';
             final remoteId =
                 data['remote_mdesk_id']?.toString().replaceAll(' ', '') ?? '';
+            final sessionId = int.tryParse(data['session_id']?.toString() ?? '');
+            if (sessionId != null && (sessionId == _dismissedCertSessionId ||
+                (_certSessionId != null && sessionId < _certSessionId!))) return;
+            final reusedExpiredCode = sessionId != null && _dismissedCertSessionId != null &&
+                sessionId > _dismissedCertSessionId!;
+            if (newCertCode.isEmpty ||
+                (newCertCode == _expiredCertCode && _certCode.isEmpty && !reusedExpiredCode)) return;
+            if (data['owner_mdesk_id'] != null && data['owner_mdesk_id'] != mdeskId) return;
+            final companyKey = companyApprovalSessionKey(data, ownerId: mdeskId, certCode: newCertCode);
+            if (companyKey != null && companyKey == _lastDispatchedCompanyKey &&
+                companyKey == _companyApprovalKey && stage == 'ready' &&
+                (_certReadinessStage == 'connecting' || _certReadinessStage == 'connected')) return;
             final wasReady = _certReadinessStage == 'ready';
-            if (newCertCode.isNotEmpty &&
-                newCertCode != _certCode &&
-                newCertCode != _expiredCertCode) {
+            if (newCertCode != _certCode) {
               final storedAt = DateTime.now().toUtc();
               setState(() {
                 _certCode = newCertCode;
+                _expiredCertCode = '';
               });
               _persistLastCertCode(newCertCode, storedAt: storedAt);
               _scheduleCertDisplayExpiry(storedAt);
             }
             if (mounted && stage.isNotEmpty) {
+              if (companyKey != null && companyKey != _companyApprovalKey &&
+                  data['expires_in_ms'] is int) {
+                _certDisplayExpiryTimer?.cancel();
+                _certDisplayExpiryTimer = Timer(Duration(milliseconds: data['expires_in_ms']),
+                    () => _clearDisplayedCertCode(markExpired: true));
+              }
               setState(() {
+                _certSessionId = sessionId;
+                _companyApprovalKey = companyKey;
                 _certReadinessStage = stage;
                 _certReadinessProgress = progress.clamp(0, 100).toInt();
                 _certReadinessMessage = progressMessage.isNotEmpty
@@ -856,6 +909,18 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
               }
             }
           } else {
+            if (_certSessionId != null && data['session_id'] == _certSessionId &&
+                data['stage'] == 'declined') {
+              _clearDisplayedCertCode();
+              showToast('피원격자가 원격 승인을 거절했습니다.');
+              return;
+            }
+            if (_companyApprovalKey != null && _certReadinessStage != 'connected' &&
+                _certReadinessStage != 'connecting') {
+              _clearDisplayedCertCode();
+              showToast('원격 승인 세션이 종료되었습니다.');
+              return;
+            }
             // 피원격자가 인증번호를 사용하면 서버에서는 즉시 사라질 수 있다.
             // 화면의 번호는 생성·표시 시점부터 5분 동안 유지하고 타이머가 지운다.
             if (_certCode.isEmpty && _expiredCertCode.isNotEmpty) {
@@ -1259,6 +1324,8 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
 
   String get _certReadinessTitle {
     switch (_certReadinessStage) {
+      case 'awaiting_approval':
+        return '피원격자 승인 대기';
       case 'issued':
         return '피원격자 실행 대기';
       case 'verified':
@@ -1339,6 +1406,8 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (_companyApprovalKey != null && _certReadinessStage == 'awaiting_approval')
+            CompanyApprovalWaitModal(key: ValueKey(_companyApprovalKey)),
           Row(
             children: [
               Container(
@@ -2300,6 +2369,17 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
       return;
     }
     _rememberDirectRemoteId(remoteId);
+    final companyKey = _companyApprovalKey;
+    if (companyKey != null) {
+      final option = _scopedLocalOptionKey(_kLastCompanySessionOption);
+      _showReconnectButton = true;
+      if (_lastDispatchedCompanyKey == companyKey ||
+          bind.mainGetLocalOption(key: option) == companyKey) return;
+      _lastDispatchedCompanyKey = companyKey;
+      unawaited(bind.mainSetLocalOption(key: option, value: companyKey));
+      _connectToDirectRemote(remoteId, automatically: true);
+      return;
+    }
     if (remoteId == _lastAutoConnectedRemoteId ||
         remoteId == _scheduledDirectRemoteId ||
         remoteId == _lastPromptedDirectRemoteId ||
@@ -2322,8 +2402,10 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
 
   Future<void> _showDirectRemoteReadyDialog(String remoteId) async {
     final cleanId = remoteId.replaceAll(' ', '');
+    final sessionId = _certSessionId;
     if (cleanId.isEmpty ||
         !mounted ||
+        _companyApprovalKey != null ||
         !_isConfirmedReadyRemoteId(cleanId) ||
         _directRemotePromptId.isNotEmpty ||
         cleanId == _lastPromptedDirectRemoteId) {
@@ -2343,6 +2425,11 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
       debugPrint('Direct Remote: Failed to bring main window forward: $e');
     }
     if (!mounted || _directRemotePromptId != cleanId) return;
+    if (_certSessionId != sessionId || _companyApprovalKey != null ||
+        !_isConfirmedReadyRemoteId(cleanId)) {
+      _directRemotePromptId = '';
+      return;
+    }
 
     if (!_showReconnectButton) {
       setState(() {
@@ -2371,7 +2458,8 @@ class _CustomRemoteViewState extends State<CustomRemoteView>
       debugPrint('Direct Remote: Ready prompt dismissed for $cleanId');
       return;
     }
-    if (!_containsReadyDirectRemoteId(_counselors, cleanId) ||
+    if (_certSessionId != sessionId || _companyApprovalKey != null ||
+        !_containsReadyDirectRemoteId(_counselors, cleanId) ||
         !_isConfirmedReadyRemoteId(cleanId)) {
       _lastPromptedDirectRemoteId = '';
       showToast('피원격자의 원격 준비가 해제되었습니다');

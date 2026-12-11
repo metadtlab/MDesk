@@ -66,10 +66,9 @@ impl ServicePriority {
         guard.installed = info.installed;
         if info.installed {
             let (identity, settings) = if info.running {
-                read_running_identity()?
+                read_running_identity(installed_profile)?
             } else {
-                let identity = Config::read_host_identity(installed_profile)
-                    .map_err(|_| "설치된 MDesk ID를 읽을 수 없습니다. MDesk 서비스를 실행한 뒤 다시 시도해 주세요.".to_owned())?;
+                let identity = Config::read_host_identity(installed_profile).ok();
                 let settings_path = installed_profile
                     .with_file_name(format!("{}2.toml", librustdesk::common::get_app_name()));
                 let settings = std::fs::read_to_string(settings_path)
@@ -77,6 +76,13 @@ impl ServicePriority {
                     .and_then(|s| hbb_common::toml::from_str::<Config2>(&s).ok());
                 (identity, settings)
             };
+            let identity = identity.unwrap_or_else(|| {
+                crate::diagnostic_event(
+                    "service_priority.session_identity",
+                    "installed identity unavailable; using a Mini session identity",
+                );
+                Config::new_mini_session_identity()
+            });
             Config::adopt_mini_host_identity(identity).map_err(|e| e.to_string())?;
             // Only connectivity settings cross over. Login tokens, registrations,
             // passwords, approval rules and stop-service remain in their profiles.
@@ -93,7 +99,7 @@ impl ServicePriority {
                     );
                 }
             }
-        } else if installed_profile.is_file() {
+        } else {
             // Migrate a previous portable identity without changing its source.
             if let Ok(identity) = Config::read_host_identity(installed_profile) {
                 Config::adopt_mini_host_identity(identity).map_err(|e| e.to_string())?;
@@ -135,7 +141,7 @@ impl ServicePriority {
     }
 }
 
-fn read_running_identity() -> Result<(Config, Option<Config2>), String> {
+fn read_running_identity(installed_profile: &Path) -> Result<(Option<Config>, Option<Config2>), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -151,10 +157,16 @@ fn read_running_identity() -> Result<(Config, Option<Config2>), String> {
             }
         });
         match result {
-            Ok((identity, settings)) => return Ok((identity, Some(settings))),
-            Err(_) if start.elapsed() < Duration::from_secs(6) => thread::sleep(Duration::from_millis(200)),
+            Ok((snapshot, settings)) => {
+                let identity = snapshot.resolve_running_host_identity(installed_profile);
+                if identity.is_some() || start.elapsed() >= Duration::from_secs(6) {
+                    return Ok((identity, Some(settings)));
+                }
+            }
+            Err(_) if start.elapsed() < Duration::from_secs(6) => {}
             Err(_) => return Err("설치된 MDesk 서비스의 ID를 확인하지 못했습니다. 기존 서비스를 유지합니다. MDesk 실행 상태를 확인해 주세요.".to_owned()),
         }
+        thread::sleep(Duration::from_millis(200));
     }
 }
 

@@ -1058,7 +1058,49 @@ impl Config {
             if !decrypted { anyhow::bail!("Installed host ID could not be decrypted"); }
             identity.id = id;
         }
+        anyhow::ensure!(identity.has_complete_host_identity(), "Installed host identity is incomplete");
         Ok(identity)
+    }
+
+    #[cfg(windows)]
+    fn has_complete_host_identity(&self) -> bool {
+        !self.id.is_empty() && self.key_pair.0.len() == 64 && self.key_pair.1.len() == 32
+    }
+
+    /// An installed host may reply before its key pair is present in the IPC
+    /// snapshot. Use a complete on-disk identity only if the known parts agree.
+    #[cfg(windows)]
+    pub fn resolve_running_host_identity(mut self, installed_profile: &Path) -> Option<Self> {
+        if self.id.is_empty() && !self.enc_id.is_empty() {
+            let (id, decrypted, _) = decrypt_str_or_original(&self.enc_id, PASSWORD_ENC_VERSION);
+            if !decrypted {
+                return None;
+            }
+            self.id = id;
+        }
+        if self.has_complete_host_identity() {
+            return Some(self);
+        }
+        if self.id.is_empty() && self.key_pair.0.is_empty() && self.key_pair.1.is_empty() {
+            return None;
+        }
+        let saved = Self::read_host_identity(installed_profile).ok()?;
+        ((self.id.is_empty() || self.id == saved.id)
+            && (self.key_pair.0.is_empty() || self.key_pair.0 == saved.key_pair.0)
+            && (self.key_pair.1.is_empty() || self.key_pair.1 == saved.key_pair.1))
+            .then_some(saved)
+    }
+
+    /// A service without a reusable identity must not register its installed
+    /// ID with a different key. Give this Mini session its own ID and keys.
+    #[cfg(windows)]
+    pub fn new_mini_session_identity() -> Self {
+        let (pk, sk) = sign::gen_keypair();
+        Self {
+            id: Self::random_id(),
+            key_pair: (sk.0.to_vec(), pk.0.to_vec()),
+            ..Self::default()
+        }
     }
 
     /// Copy only identity, never the installed account/password/approval policy.
@@ -1066,9 +1108,10 @@ impl Config {
     #[cfg(windows)]
     pub fn adopt_mini_host_identity(mut identity: Self) -> crate::ResultType<()> {
         if !MINI_PROFILE.load(std::sync::atomic::Ordering::SeqCst)
-            || identity.id.is_empty() || identity.key_pair.0.len() != 64
-            || identity.key_pair.1.len() != 32
-        { anyhow::bail!("A complete installed host identity is required for Mini handover"); }
+            || !identity.has_complete_host_identity()
+        {
+            anyhow::bail!("Mini 호스트 ID와 키를 설정할 수 없습니다.");
+        }
         identity.password.clear();
         identity.salt.clear();
         let mut current = CONFIG.write().unwrap();
@@ -1778,11 +1821,16 @@ impl Config {
         }
     }
 
+    fn random_id() -> String {
+        rand::thread_rng()
+            .gen_range(1_000_000_000..2_000_000_000)
+            .to_string()
+    }
+
     pub fn update_id() {
         // to-do: how about if one ip register a lot of ids?
         let id = Self::get_id();
-        let mut rng = rand::thread_rng();
-        let new_id = rng.gen_range(1_000_000_000..2_000_000_000).to_string();
+        let new_id = Self::random_id();
         Config::set_id(&new_id);
         log::info!("id updated from {} to {}", id, new_id);
     }
@@ -3873,6 +3921,26 @@ mod tests {
 
         let identity = Config::read_host_identity(&installed_file).unwrap();
         assert_eq!(identity.id, installed.id);
+        let ipc_encoded: Config = toml::from_str(std::str::from_utf8(&installed_bytes).unwrap()).unwrap();
+        assert!(ipc_encoded.id.is_empty());
+        let decoded = ipc_encoded.resolve_running_host_identity(&installed_file).unwrap();
+        assert_eq!(decoded.id, installed.id);
+        assert_eq!(decoded.key_pair, installed.key_pair);
+        let partial = Config { id: installed.id.clone(), ..Default::default() };
+        let partial_file = installed_file.with_extension("partial");
+        fs::write(&partial_file, toml::to_string(&partial).unwrap()).unwrap();
+        assert!(Config::read_host_identity(&partial_file).is_err());
+        let recovered = partial.clone().resolve_running_host_identity(&installed_file).unwrap();
+        assert_eq!(recovered.key_pair, installed.key_pair);
+        let missing_file = installed_file.with_extension("missing");
+        assert!(partial.resolve_running_host_identity(&missing_file).is_none());
+        assert!(Config::default().resolve_running_host_identity(&installed_file).is_none());
+        let mismatched = Config { id: "another-host".into(), ..Default::default() };
+        assert!(mismatched.resolve_running_host_identity(&installed_file).is_none());
+        let mismatched_key = Config { id: installed.id.clone(), key_pair: (vec![], vec![0; 32]), ..Default::default() };
+        assert!(mismatched_key.resolve_running_host_identity(&installed_file).is_none());
+        let short_key = Config { id: installed.id.clone(), key_pair: (vec![0; 63], vec![0; 32]), ..Default::default() };
+        assert!(!short_key.has_complete_host_identity());
         enable_mini_profile();
         assert_ne!(Config::file(), installed_file);
         assert_ne!(Config::ipc_path(""), installed_pipe);
@@ -3883,11 +3951,20 @@ mod tests {
         assert!(Config::get_permanent_password().is_empty());
         Config::set_permanent_password("synthetic Mini password");
         Config::set_option("approve-mode".into(), "click".into());
-        assert_eq!(fs::read(installed_file).unwrap(), installed_bytes);
-        assert_eq!(fs::read(installed_settings).unwrap(), settings_bytes);
+        assert_eq!(fs::read(&installed_file).unwrap(), installed_bytes);
+        assert_eq!(fs::read(&installed_settings).unwrap(), settings_bytes);
         let mini_before = fs::read(Config::file()).unwrap();
         assert!(Config::adopt_mini_host_identity(Config::default()).is_err());
         assert_eq!(fs::read(Config::file()).unwrap(), mini_before);
+        let session = Config::new_mini_session_identity();
+        assert!(session.has_complete_host_identity());
+        assert_ne!(session.id, installed.id);
+        assert_ne!(session.key_pair, installed.key_pair);
+        Config::adopt_mini_host_identity(session.clone()).unwrap();
+        assert_eq!(Config::get_id(), session.id);
+        assert_eq!(Config::get_key_pair(), session.key_pair);
+        assert_eq!(fs::read(&installed_file).unwrap(), installed_bytes);
+        assert_eq!(fs::read(&installed_settings).unwrap(), settings_bytes);
     }
 
     #[test]

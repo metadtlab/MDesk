@@ -13,7 +13,7 @@ use std::{
 use winapi::{
     shared::{
         ntdef::HANDLE,
-        winerror::{ERROR_FILE_NOT_FOUND, WAIT_TIMEOUT},
+        winerror::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, WAIT_TIMEOUT},
     },
     um::{
         handleapi::CloseHandle,
@@ -48,6 +48,32 @@ impl Drop for Handle {
 
 fn lease_name(app: &str) -> String {
     format!("Global\\{app}Mini.ServiceHandover")
+}
+
+/// Kept by the user-facing host from process entry through shutdown. The
+/// recovery child has its own lease, which can outlive the host.
+pub struct MiniInstance {
+    _handle: Handle,
+}
+
+impl MiniInstance {
+    pub fn try_acquire() -> io::Result<Option<Self>> {
+        Self::try_acquire_named(r"Global\MDeskMini.PrimaryHost")
+    }
+
+    fn try_acquire_named(name: &str) -> io::Result<Option<Self>> {
+        let name = wide(name);
+        let raw = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+        let status = io::Error::last_os_error();
+        if raw.is_null() {
+            return Err(status);
+        }
+        let handle = Handle(raw);
+        if status.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) {
+            return Ok(None);
+        }
+        Ok(Some(Self { _handle: handle }))
+    }
 }
 
 /// New installed clients wait while Mini owns the handover instead of launching
@@ -442,6 +468,28 @@ mod tests {
         );
         assert!(service.running.get());
         assert_eq!(*service.events.borrow(), vec!["stop", "restore"]);
+    }
+
+    #[test]
+    fn primary_instance_rejects_a_second_process_before_handover_and_allows_relaunch() {
+        const CHILD: &str = "MDESK_MINI_TEST_PRIMARY_MUTEX";
+        if let Ok(name) = std::env::var(CHILD) {
+            assert!(MiniInstance::try_acquire_named(&name).unwrap().is_none());
+            return;
+        }
+        let app = format!("MiniInstanceTest{}", std::process::id());
+        let name = format!(r"Local\{app}.PrimaryHost");
+        let first = MiniInstance::try_acquire_named(&name).unwrap().unwrap();
+        assert!(!handover_active(&app));
+        let duplicate = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("primary_instance_rejects_a_second_process_before_handover_and_allows_relaunch")
+            .env(CHILD, &name)
+            .output()
+            .unwrap();
+        assert!(duplicate.status.success(), "{}", String::from_utf8_lossy(&duplicate.stdout));
+        let _recovery_lease = Lease::acquire(&app).unwrap();
+        drop(first);
+        assert!(MiniInstance::try_acquire_named(&name).unwrap().is_some());
     }
 
     #[test]

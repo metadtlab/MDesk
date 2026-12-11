@@ -66,6 +66,15 @@ use crate::virtual_display_manager;
 use std::collections::HashSet;
 pub type Sender = mpsc::UnboundedSender<(Instant, Arc<Message>)>;
 
+#[cfg(windows)]
+static MINI_SESSION_OWNER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Scope the customer's approval to the PC that issued this Mini certificate.
+#[cfg(windows)]
+pub fn restrict_mini_session_to_owner(owner: String) {
+    MINI_SESSION_OWNER.set(owner).expect("Mini session owner already set");
+}
+
 lazy_static::lazy_static! {
     static ref PASSWORD_FAILURES: Mutex<PasswordAttemptLimiter> = Default::default();
     static ref TWO_FACTOR_FAILURES: Mutex<HashMap<String, (i32, i32, i32)>> = Default::default();
@@ -2504,6 +2513,12 @@ impl Connection {
         if self.authorized {
             return;
         }
+        #[cfg(windows)]
+        if MINI_SESSION_OWNER.get().is_some_and(|owner| owner != &self.lr.my_id) {
+            self.port_forward_socket = None;
+            self.send_login_error("Connection not approved").await;
+            return;
+        }
         if self.require_2fa.is_some() && !self.is_recent_session(true).await && !self.from_switch {
             self.require_2fa.as_ref().map(|totp| {
                 let bot = crate::auth_2fa::TelegramBot::get();
@@ -3858,6 +3873,19 @@ impl Connection {
             }
         }
         // After handling CloseReason messages, proceed to process other message types
+        #[cfg(windows)]
+        if let Some(owner) = MINI_SESSION_OWNER.get() {
+            let login = match msg.union.as_ref() {
+                Some(message::Union::LoginRequest(login)) => Some(login),
+                Some(message::Union::SwitchSidesResponse(switch)) => switch.lr.as_ref(),
+                _ => None,
+            };
+            if login.is_some_and(|login| login.my_id != *owner) {
+                self.port_forward_socket = None;
+                self.send_login_error("Connection not approved").await;
+                return false;
+            }
+        }
         if let Some(message::Union::LoginRequest(lr)) = msg.union {
             crate::connection_diagnostics::event("host", &lr.session_id.to_string(), "login.received", &[
                 ("peer", &lr.my_id), ("local_id", &self.inner.id().to_string()),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
@@ -524,6 +525,43 @@ class UserModel {
       url = url.replaceFirst('http://', 'https://');
     }
     return url.replaceFirst(RegExp(r'/$'), '');
+  }
+
+  Future<Map<String, dynamic>> desktopAnnouncements(String account) async {
+    final server = await _accountApiServer();
+    final token = _readLocalOption('access_token');
+    if (account.isEmpty || userName.value != account || token.isEmpty) {
+      return {'notices': []};
+    }
+    final response = await flutter_http.get(Uri.parse('$server/api/desktop/announcements'),
+        headers: {'Authorization': 'Bearer $token'}).timeout(const Duration(seconds: 10));
+    if (userName.value != account || token != _readLocalOption('access_token') ||
+        response.statusCode == 401 || response.statusCode == 403) return {'notices': []};
+    if (response.statusCode != 200) throw StateError('Announcements unavailable');
+    return jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
+  }
+
+  Future<void> hideDesktopAnnouncement(String account, int id, String day) async {
+    final server = await _accountApiServer();
+    final token = _readLocalOption('access_token');
+    if (account.isEmpty || userName.value != account || token.isEmpty) throw StateError('Account changed');
+    final response = await flutter_http.post(Uri.parse('$server/api/desktop/announcements/$id/hide-today'),
+        headers: {'Authorization': 'Bearer $token', 'Content-Type': 'application/json'},
+        body: jsonEncode({'day': day})).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 204) throw StateError('Could not hide announcement');
+  }
+
+  Future<Uint8List> desktopAnnouncementImage(String account, int noticeId, int position) async {
+    final server = await _accountApiServer();
+    final token = _readLocalOption('access_token');
+    if (account.isEmpty || userName.value != account || token.isEmpty) throw StateError('Account changed');
+    final uri = Uri.parse('$server/api/desktop/announcements/$noticeId/images/$position');
+    final response = await flutter_http.get(uri, headers: {'Authorization': 'Bearer $token'})
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode != 200 || account != userName.value || token != _readLocalOption('access_token')) {
+      throw StateError('Announcement image unavailable');
+    }
+    return response.bodyBytes;
   }
 
   bool _shouldRefreshAccessToken() {

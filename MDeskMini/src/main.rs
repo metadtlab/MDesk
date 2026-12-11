@@ -8,6 +8,8 @@ mod about;
 #[cfg(target_os = "windows")]
 mod cert_prompt;
 #[cfg(target_os = "windows")]
+mod company_consent;
+#[cfg(target_os = "windows")]
 mod self_cleanup;
 #[cfg(target_os = "windows")]
 mod service_priority;
@@ -263,6 +265,10 @@ struct CertVerifyResponse {
     #[serde(default)]
     connection_token: String,
     #[serde(default)]
+    agent_company_notice: bool,
+    #[serde(default)]
+    company_name: String,
+    #[serde(default)]
     message: String,
 }
 
@@ -275,6 +281,20 @@ struct CertVerification {
     owner_mdesk_id: String,
     session_id: i64,
     connection_token: String,
+    notice_company: Option<String>,
+}
+
+impl CertVerifyResponse {
+    fn notice_company(&self, interactive: bool) -> Result<Option<String>, String> {
+        if !self.agent_company_notice {
+            return Ok(None);
+        }
+        let company = self.company_name.trim();
+        if !interactive || company.is_empty() || company.chars().any(char::is_control) {
+            return Err("Cannot display the required company approval notice".to_owned());
+        }
+        Ok(Some(company.to_owned()))
+    }
 }
 
 fn main() {
@@ -318,6 +338,22 @@ fn main() {
         }
         return;
     }
+    #[cfg(target_os = "windows")]
+    let _primary_instance = if matches!(first_arg.as_deref(), None | Some("serve")) {
+        match platform::windows::service_handover::MiniInstance::try_acquire() {
+            Ok(Some(instance)) => Some(instance),
+            Ok(None) => return,
+            Err(error) => {
+                show_error_popup(
+                    "MDeskMini",
+                    &format!("Mini 실행 상태를 확인할 수 없습니다.\n{error}"),
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let _secure_log_cleanup = SecureLogCleanup;
     #[cfg(target_os = "windows")]
     {
@@ -951,7 +987,7 @@ fn run_serve(options: ServeOptions) {
         "인증번호를 확인하고 있습니다.",
     );
     let cert_verification = match require_certificate(apply_certificate_bootstrap(&options)) {
-        Ok(verification) => Some(verification),
+        Ok(verification) => verification,
         Err(err) => {
             diagnostic_event("cert.bootstrap_failed", &err);
             #[cfg(target_os = "windows")]
@@ -960,7 +996,24 @@ fn run_serve(options: ServeOptions) {
             secure_process_exit(1);
         }
     };
-    let certificate_verified = cert_verification.is_some();
+    #[cfg(target_os = "windows")]
+    if let Some(company) = cert_verification.notice_company.as_deref() {
+        let approved = company_consent::show(company);
+        if !approved {
+            diagnostic_event("company_consent.declined", "host startup cancelled");
+            let _ = post_cert_readiness(
+                &cert_verification, options.api.as_deref().unwrap_or_default(),
+                "progress", Some("declined"), 1,
+            );
+            common::global_clean();
+            secure_process_exit(0);
+        }
+        librustdesk::restrict_mini_session_to_owner(cert_verification.owner_mdesk_id.clone());
+    }
+    // The operator can dismiss the approval notice while the local host starts.
+    report_readiness_stage_async(
+        cert_verification.clone(), options.api.clone().unwrap_or_default(), "preparing",
+    );
     #[cfg(target_os = "windows")]
     {
         update_startup_progress(waiting_window.as_ref(), 50, "MDesk 준비중",
@@ -974,13 +1027,6 @@ fn run_serve(options: ServeOptions) {
     }
     apply_host_policy(&options);
     diagnostic_event("policy.applied", "host acceptance policy applied");
-    if let Some(verification) = cert_verification.clone() {
-        report_readiness_stage_async(
-            verification,
-            options.api.clone().unwrap_or_default(),
-            "preparing",
-        );
-    }
 
     #[cfg(target_os = "windows")]
     update_startup_progress(
@@ -1025,7 +1071,7 @@ fn run_serve(options: ServeOptions) {
         "작업 표시줄 아이콘을 준비하고 있습니다.",
     );
     #[cfg(target_os = "windows")]
-    let tray_icon = TrayIcon::spawn();
+    let tray_icon = TrayIcon::spawn(Duration::from_secs(2));
     #[cfg(target_os = "windows")]
     diagnostic_event(
         "tray.ready",
@@ -1059,21 +1105,14 @@ fn run_serve(options: ServeOptions) {
         show_error_popup("MDeskMini", &error);
         secure_process_exit(1);
     }
-    if let Some(verification) = cert_verification.clone() {
-        report_readiness_stage_async(
-            verification,
-            options.api.clone().unwrap_or_default(),
-            "service_ready",
-        );
-    }
-
-    if let Some(verification) = cert_verification {
-        diagnostic_event(
-            "rendezvous.reporter_spawn",
-            &format!("peer_id={}", verification.verified_peer_id),
-        );
-        spawn_rendezvous_ready_reporter(verification, options.api.clone().unwrap_or_default());
-    }
+    report_readiness_stage_async(
+        cert_verification.clone(), options.api.clone().unwrap_or_default(), "service_ready",
+    );
+    diagnostic_event(
+        "rendezvous.reporter_spawn",
+        &format!("peer_id={}", cert_verification.verified_peer_id),
+    );
+    spawn_rendezvous_ready_reporter(cert_verification, options.api.clone().unwrap_or_default());
 
     #[cfg(target_os = "windows")]
     update_startup_progress(
@@ -1088,7 +1127,7 @@ fn run_serve(options: ServeOptions) {
             &server_thread,
             waiting_window.as_ref(),
             options.approve_mode,
-            certificate_verified,
+            true,
         );
     }
 
@@ -1250,7 +1289,11 @@ fn apply_certificate_bootstrap(options: &ServeOptions) -> Result<Option<CertVeri
         certnum
     };
 
-    match verify_cert_number(&certnum, options.api.as_deref().unwrap_or_default()) {
+    match verify_cert_number(
+        &certnum,
+        options.api.as_deref().unwrap_or_default(),
+        cfg!(windows) && !options.headless,
+    ) {
         Ok(verification) => {
             clear_clipboard_cert_if_matches(&certnum);
             Config::set_option("custom-certno".to_owned(), "true".to_owned());
@@ -1478,7 +1521,11 @@ fn secure_api_client(url: &str, timeout: Duration) -> Result<Client, String> {
         .map_err(|err| format!("http client build failed: {err}"))
 }
 
-fn verify_cert_number(cert_code: &str, api_hint: &str) -> Result<CertVerification, String> {
+fn verify_cert_number(
+    cert_code: &str,
+    api_hint: &str,
+    supports_company_notice: bool,
+) -> Result<CertVerification, String> {
     if cert_code.trim().is_empty() {
         return Err("certno is empty".to_owned());
     }
@@ -1497,6 +1544,7 @@ fn verify_cert_number(cert_code: &str, api_hint: &str) -> Result<CertVerificatio
     let body = json!({
         "cert_code": cert_code.trim(),
         "peer_id": peer_id,
+        "supports_company_notice": supports_company_notice,
     });
 
     let client = secure_api_client(&verify_url, Duration::from_secs(10))?;
@@ -1581,6 +1629,7 @@ fn verify_cert_number(cert_code: &str, api_hint: &str) -> Result<CertVerificatio
         owner_mdesk_id: owner_mdesk_id.to_owned(),
         session_id: parsed.session_id,
         connection_token: parsed.connection_token.trim().to_owned(),
+        notice_company: parsed.notice_company(supports_company_notice)?,
     })
 }
 
@@ -1951,10 +2000,22 @@ struct TrayIcon {
 }
 
 #[cfg(target_os = "windows")]
+fn start_window_thread<T: Send + 'static>(
+    timeout: Duration,
+    run: impl FnOnce(std::sync::mpsc::SyncSender<T>) + Send + 'static,
+) -> Option<(T, thread::JoinHandle<()>)> {
+    let (ready, receiver) = std::sync::mpsc::sync_channel(0);
+    let worker = thread::spawn(move || run(ready));
+    // After a timeout the UI thread's send fails, so it destroys the window
+    // instead of entering its message loop with no owner.
+    let window = receiver.recv_timeout(timeout).ok()?;
+    Some((window, worker))
+}
+
+#[cfg(target_os = "windows")]
 impl TrayIcon {
-    fn spawn() -> Option<Self> {
-        let (tx, rx) = std::sync::mpsc::channel::<Option<usize>>();
-        let ui_thread = thread::spawn(move || {
+    fn spawn(timeout: Duration) -> Option<Self> {
+        let (hwnd, ui_thread) = start_window_thread(timeout, |ready| {
             TASKBAR_CREATED_MESSAGE.get_or_init(|| unsafe {
                 RegisterWindowMessageW(PCWSTR(to_wide("TaskbarCreated").as_ptr()))
             });
@@ -1987,10 +2048,7 @@ impl TrayIcon {
                 )
             } {
                 Ok(hwnd) => hwnd,
-                Err(_) => {
-                    let _ = tx.send(None);
-                    return;
-                }
+                Err(_) => return,
             };
 
             if let Some(&message) = TASKBAR_CREATED_MESSAGE.get().filter(|&&message| message != 0) {
@@ -2003,12 +2061,14 @@ impl TrayIcon {
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
-                let _ = tx.send(None);
                 return;
             }
             TRAY_WINDOW_HWND.store(hwnd.0 as isize, Ordering::Release);
 
-            let _ = tx.send(Some(hwnd.0 as usize));
+            if ready.send(hwnd.0 as usize).is_err() {
+                unsafe { let _ = DestroyWindow(hwnd); }
+                return;
+            }
 
             let mut msg = MSG::default();
             loop {
@@ -2024,18 +2084,11 @@ impl TrayIcon {
                     DispatchMessageW(&msg);
                 }
             }
-        });
-
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Some(hwnd)) => Some(Self {
-                hwnd: HWND(hwnd as *mut c_void),
-                ui_thread: Some(ui_thread),
-            }),
-            _ => {
-                let _ = ui_thread.join();
-                None
-            }
-        }
+        })?;
+        Some(Self {
+            hwnd: HWND(hwnd as *mut c_void),
+            ui_thread: Some(ui_thread),
+        })
     }
 
     fn close(mut self) {
@@ -2191,8 +2244,7 @@ impl WaitingWindow {
         PROGRESS_TRACK_HWND.store(0, Ordering::Relaxed);
         PROGRESS_FILL_HWND.store(0, Ordering::Relaxed);
 
-        let (tx, rx) = std::sync::mpsc::channel::<Option<(usize, usize, usize, usize)>>();
-        let ui_thread = thread::spawn(move || {
+        let (handles, ui_thread) = start_window_thread(Duration::from_secs(2), |ready| {
             let class_name = to_wide("MDeskMiniWaitingClass");
             let title = to_wide("MDesk 원격대기중");
             let body = to_wide("원격 연결 요청을 기다리는 중입니다.");
@@ -2231,10 +2283,7 @@ impl WaitingWindow {
                 )
             } {
                 Ok(hwnd) => hwnd,
-                Err(_) => {
-                    let _ = tx.send(None);
-                    return;
-                }
+                Err(_) => return,
             };
 
             let label_hwnd = unsafe {
@@ -2316,9 +2365,11 @@ impl WaitingWindow {
             }
 
             let label_ptr = label_hwnd.map(|h| h.0 as usize).unwrap_or(0);
-            let track_ptr = progress_track_hwnd.map(|h| h.0 as usize).unwrap_or(0);
             let fill_ptr = progress_fill_hwnd.map(|h| h.0 as usize).unwrap_or(0);
-            let _ = tx.send(Some((hwnd.0 as usize, label_ptr, track_ptr, fill_ptr)));
+            if ready.send((hwnd.0 as usize, label_ptr, fill_ptr)).is_err() {
+                unsafe { let _ = DestroyWindow(hwnd); }
+                return;
+            }
 
             let mut msg = MSG::default();
             loop {
@@ -2331,28 +2382,14 @@ impl WaitingWindow {
                     DispatchMessageW(&msg);
                 }
             }
-        });
-
-        match rx.recv_timeout(Duration::from_secs(2)) {
-            Ok(Some((hwnd, label_hwnd, _progress_track_hwnd, progress_fill_hwnd))) => Some(Self {
-                hwnd: HWND(hwnd as *mut c_void),
-                label_hwnd: if label_hwnd == 0 {
-                    None
-                } else {
-                    Some(HWND(label_hwnd as *mut c_void))
-                },
-                progress_fill_hwnd: if progress_fill_hwnd == 0 {
-                    None
-                } else {
-                    Some(HWND(progress_fill_hwnd as *mut c_void))
-                },
-                ui_thread: Some(ui_thread),
-            }),
-            _ => {
-                let _ = ui_thread.join();
-                None
-            }
-        }
+        })?;
+        let (hwnd, label_hwnd, progress_fill_hwnd) = handles;
+        Some(Self {
+            hwnd: HWND(hwnd as *mut c_void),
+            label_hwnd: (label_hwnd != 0).then_some(HWND(label_hwnd as *mut c_void)),
+            progress_fill_hwnd: (progress_fill_hwnd != 0).then_some(HWND(progress_fill_hwnd as *mut c_void)),
+            ui_thread: Some(ui_thread),
+        })
     }
 
     fn set_status(&self, title: &str, body: &str) {
@@ -2789,7 +2826,6 @@ fn approval_action(
 
 #[cfg(target_os = "windows")]
 fn prompt_approval(client: &CmClient) -> bool {
-    let title = "MDeskMini";
     let body = format!(
         "원격을 허용할까요?\n\n원격 ID: {}\n이름: {}",
         if client.peer_id.is_empty() {
@@ -2804,8 +2840,13 @@ fn prompt_approval(client: &CmClient) -> bool {
         }
     );
 
-    let title_w = to_wide(title);
-    let body_w = to_wide(&body);
+    prompt_yes_no(&body)
+}
+
+#[cfg(target_os = "windows")]
+fn prompt_yes_no(body: &str) -> bool {
+    let title_w = to_wide("MDeskMini");
+    let body_w = to_wide(body);
     let result = unsafe {
         MessageBoxW(
             None,
@@ -2858,6 +2899,21 @@ fn to_wide(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn company_notice_requires_a_displayable_name_and_interactive_approval() {
+        let legacy: CertVerifyResponse = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(legacy.notice_company(false).unwrap(), None);
+        let mut response: CertVerifyResponse = serde_json::from_value(json!({
+            "agent_company_notice": true, "company_name": " 한빛 "
+        })).unwrap();
+        assert!(response.notice_company(false).is_err());
+        assert_eq!(response.notice_company(true).unwrap().as_deref(), Some("한빛"));
+        for invalid in ["", "   ", "회사\0이름"] {
+            response.company_name = invalid.to_owned();
+            assert!(response.notice_company(true).is_err());
+        }
+    }
+
+    #[test]
     fn gpu_discovery_child_uses_dedicated_handler() {
         assert_eq!(
             internal_mode_from_arg(Some("--check-hwcodec-config")),
@@ -2876,10 +2932,25 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn late_window_startup_releases_the_worker_without_waiting_for_its_message_loop() {
+        let (resume, delayed) = std::sync::mpsc::channel();
+        let (cleanup, closed) = std::sync::mpsc::channel();
+        let window = start_window_thread(Duration::ZERO, move |ready| {
+            delayed.recv_timeout(Duration::from_secs(5)).unwrap();
+            cleanup.send(ready.send(()).is_err()).unwrap();
+        });
+        assert!(window.is_none());
+        resume.send(()).unwrap();
+        assert!(closed.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn tray_information_lifecycle() {
         use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_USERDATA};
 
-        let tray = TrayIcon::spawn().expect("interactive Windows notification area required");
+        let tray = TrayIcon::spawn(Duration::from_secs(15))
+            .expect("interactive Windows notification area required");
         let owner = tray.hwnd;
         let open = || unsafe {
             SendMessageW(

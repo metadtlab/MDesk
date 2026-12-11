@@ -14,3 +14,18 @@ BEGIN
     DEFPUSHBUTTON "확인", IDOK, 122, 82, 54, 18
     PUSHBUTTON "취소", IDCANCEL, 184, 82, 54, 18
 END
+
+// The read-only company name wraps and can be scrolled for long legal names.
+102 DIALOGEX 0, 0, 290, 152
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_TOPMOST
+CAPTION "MDeskMini - 원격 지원 승인"
+FONT 12, "맑은 고딕"
+BEGIN
+    CONTROL "", 1010, "Edit", WS_CHILD | WS_VISIBLE | ES_READONLY | ES_MULTILINE | ES_CENTER | ES_AUTOVSCROLL | WS_VSCROLL, 12, 12, 266, 32
+    CTEXT "위 회사에서 원격을 진행하려고 합니다.", -1, 12, 47, 266, 15
+    CTEXT "승인하시려면 ""예""를 눌러주세요.", 1011, 12, 69, 266, 15
+    CTEXT "원격지원을 요청하신 회사가 아니면 ""아니요""를 눌러주세요.", 1012, 12, 87, 266, 25
+    DEFPUSHBUTTON "아니요(&N)", IDNO, 149, 123, 62, 20
+    PUSHBUTTON "예(&Y)", IDYES, 79, 123, 62, 20
+END
