@@ -87,6 +87,9 @@ def main():
             deb1 = make_deb(root, '1.0.0')
             publish(deb1)
             repo1 = current()
+            direct = root / 'output/upload/executables/MDesk-linux-amd64.deb'
+            assert digest(direct) == digest(deb1)
+            assert 'href="/executables/MDesk-linux-amd64.deb"' in (repo1 / 'index.html').read_text()
             command('bash', '-n', str(repo1 / 'install-mdesk.sh'))
             command('gpgv', '--keyring', str(repo1 / 'mdesk-archive-keyring.gpg'),
                     str(repo1 / 'dists/noble/Release.gpg'), str(repo1 / 'dists/noble/Release'))
@@ -144,7 +147,10 @@ def main():
 
                 old_pool = {path.relative_to(repo1): digest(path) for path in (repo1 / 'pool').rglob('*.deb')}
                 old_hashes = {path.relative_to(repo1): digest(path) for path in repo1.glob('dists/**/by-hash/*/*')}
-                publish(make_deb(root, '1.0.1'))
+                deb2 = make_deb(root, '1.0.1')
+                updated_digest = digest(deb2)
+                publish(deb2)
+                assert digest(direct) == updated_digest
                 repo2 = current()
                 for path, expected in {**old_pool, **old_hashes}.items():
                     assert digest(repo2 / path) == expected
@@ -169,6 +175,7 @@ def main():
             assert 'Expected Package' in publish(make_deb(root, '2.0.0', name='other'), ok=False)
             assert 'Expected Package' in publish(make_deb(root, '2.0.0', arch='arm64'), ok=False)
             assert (root / 'output/latest.json').read_bytes() == pointer
+            assert digest(direct) == updated_digest
             print('PASS: overwrite/equivalent APT version, downgrade, wrong package and wrong architecture rejected; prior release preserved', flush=True)
 
             command('python3', str(PUBLISHER), '--config', str(auto_config), '--auto-key', '--deb', str(deb1))

@@ -4,6 +4,29 @@ import 'package:flutter_hbb/utils/mdesk_update_checker.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('Linux notices compare build numbers and full Debian rebuild stamps', () {
+    String? check(String version) => mdeskLinuxUpdate({
+          'platform': 'linux',
+          'file_name': mdeskLinuxFilename,
+          'package_version': version,
+        }, '1.8.4.601+linux.20261211160843800191');
+    expect(check('1.8.4.601+linux.20261211160843800191'), '');
+    expect(check('1.8.4.601+linux.20261211160843800190'), '');
+    expect(check('1.8.4.601+linux.20261211160843800192'),
+        '1.8.4.601+linux.20261211160843800192');
+    expect(check('1.8.4.602'), '1.8.4.602');
+    expect(check('1.8.4.99'), '');
+    expect(check('1.8.5'), '1.8.5');
+    expect(check('1.7.9.900'), '');
+    expect(check('broken'), isNull);
+    expect(mdeskLinuxUpdate({'file_version': '9.9.9.999'}, '1.8.4'), isNull);
+    expect(mdeskLinuxUpdate({
+      'platform': 'linux',
+      'file_name': 'MDesk_portable.exe',
+      'package_version': '9.9.9.999',
+    }, '1.8.4'), isNull);
+  });
+
   testWidgets('finds a release published while the app stays open',
       (tester) async {
     var calls = 0;

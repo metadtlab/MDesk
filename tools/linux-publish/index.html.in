@@ -47,11 +47,9 @@
     .primary .icon { width: 21px; height: 21px; }
     .copy-status { min-height: 20px; margin: 10px 0 0; text-align: center; font-size: 11px; line-height: 1.8; color: #738099; word-break: keep-all; }
     .copy-status.success { color: #208555; }
-    .direct-download { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin: 16px 0 0; font-size: 12px; }
-    .direct-download span { color: #8b95a8; }
-    .direct-download a { display: inline-flex; align-items: center; gap: 5px; color: #4261be; font-weight: 800; padding: 3px 0; }
-    .direct-download a:hover { text-decoration: underline; text-underline-offset: 4px; }
-    .direct-download .icon { width: 15px; height: 15px; }
+    .copy-install { display: flex; align-items: center; justify-content: center; gap: 7px; width: 100%; min-height: 44px; margin-top: 12px; border: 1px solid #cbd6f4; border-radius: 12px; color: #3453b1; background: #f2f5ff; font-size: 14px; font-weight: 800; }
+    .copy-install:hover { background: #e7edff; }
+    .copy-install .icon { width: 17px; height: 17px; }
     .extras { margin-top: 27px; border-top: 1px solid #e6e9f0; }
     details { border-bottom: 1px solid #e6e9f0; }
     summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 0; cursor: pointer; list-style: none; color: #536079; font-size: 12px; font-weight: 700; }
@@ -83,7 +81,6 @@
       .hint { font-size: 10px; }
       pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; padding: 13px; line-height: 1.9; }
       .primary { min-height: 56px; font-size: 16px; }
-      .direct-download { font-size: 11px; }
       .extras { margin-top: 23px; }
     }
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } }
@@ -105,24 +102,27 @@
       <header class="hero">
         <img class="logo" src="@LOGO_DATA_URL@" alt="MDesk 메타데이터랩" width="88" height="88">
         <h1 id="page-title">MDesk Linux</h1>
-        <p class="subtitle">리눅스에서도 안전하고 빠른 원격 제어<br>설치 명령어를 복사해 간편하게 시작하세요</p>
+        <p class="subtitle">Ubuntu용 설치 파일을 받거나 터미널에서 설치하세요.</p>
         <div class="platforms" aria-label="지원 환경 및 버전">
           <span class="pill os"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>Ubuntu 24.04 / 26.04 LTS</span>
           <span class="pill">64비트 (x64)</span>
-          <span class="pill">v@DISPLAY_VERSION@</span>
+          <span class="pill" id="download-version" hidden></span>
         </div>
 <nav class="os-nav" aria-label="운영체제별 다운로드"><a href="@HOME_URL@/windows/">Windows</a><a href="@HOME_URL@/mac/">macOS</a><a href="@HOME_URL@/linux/" aria-current="page">Linux</a></nav>
       </header>
+      <a class="primary" id="direct-download" href="/executables/MDesk-linux-amd64.deb" download="MDesk-linux-amd64.deb">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M12 3v12m-5-5 5 5 5-5"/></svg>
+        <span>Ubuntu용 다운로드 (.deb)</span>
+      </a>
       <section class="install" aria-labelledby="install-title">
-        <div class="section-heading"><h2 id="install-title">터미널로 설치</h2><span class="hint">아래 두 줄을 실행하세요</span></div>
+        <div class="section-heading"><h2 id="install-title">터미널로 설치</h2><span class="hint">APT v@DISPLAY_VERSION@</span></div>
         <div class="terminal">
           <div class="terminal-bar"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 6 6-6 6m9 0h7"/></svg>Terminal</div>
           <pre><code id="install-command">curl -fsSLo install-mdesk.sh @BASE_URL@/install-mdesk.sh
 sudo bash install-mdesk.sh</code></pre>
         </div>
-        <button class="primary" type="button" data-copy="install-command" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg><span>설치 명령어 복사</span></button>
+        <button class="copy-install" type="button" data-copy="install-command" hidden><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg><span>설치 명령어 복사</span></button>
         <p class="copy-status" id="copy-status" role="status" aria-live="polite">터미널에 붙여넣고 실행한 뒤, 리눅스 로그인 암호를 입력하세요.</p>
-        <div class="direct-download"><span>설치 파일이 필요하신가요?</span><a href="pool/main/m/mdesk/@FILENAME@" download><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M12 3v12m-5-5 5 5 5-5"/></svg>.deb 직접 다운로드</a></div>
       </section>
       <section class="extras" aria-label="추가 설치 안내">
         <details>
@@ -135,11 +135,11 @@ sudo apt-get install --only-upgrade mdesk</code></pre>
           </div>
         </details>
         <details>
-          <summary>설치 파일 및 서명 정보<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+          <summary>APT 패키지 및 서명 정보<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
           <div class="detail-body">
-            <p>터미널 설치는 서명된 저장소로 패키지를 검증합니다. .deb 파일을 직접 설치할 경우 아래 공개키와 체크섬으로 파일을 확인할 수 있습니다.</p>
+            <p>터미널로 설치하면 APT가 저장소 서명을 확인합니다. 아래 체크섬은 이 저장소의 패키지에 적용됩니다.</p>
             <span class="version">패키지 버전: @VERSION@</span>
-            <div class="file-links"><a href="mdesk-archive-keyring.asc" download>공개 서명 키</a><a href="SHA256SUMS" download>체크섬</a><a href="SHA256SUMS.asc" download>체크섬 서명</a></div>
+            <div class="file-links"><a id="apt-download" href="pool/main/m/mdesk/@FILENAME@" download>APT 패키지</a><a href="mdesk-archive-keyring.asc" download>공개 서명 키</a><a href="SHA256SUMS" download>체크섬</a><a href="SHA256SUMS.asc" download>체크섬 서명</a></div>
             <p>서명 키 지문</p>
             <div class="fingerprint">@FINGERPRINT@</div>
           </div>
@@ -150,6 +150,37 @@ sudo apt-get install --only-upgrade mdesk</code></pre>
   </main>
   <script>
     (() => {
+      const direct = document.getElementById('direct-download');
+      const directUrl = direct.href;
+      const version = document.getElementById('download-version');
+      async function refreshDownload() {
+        if (document.hidden) return;
+        try {
+          const response = await fetch('/api/version/latest?platform=linux', {
+            cache: 'no-store', signal: AbortSignal.timeout(10000)
+          });
+          if (!response.ok) return;
+          const { code, data } = await response.json();
+          if (data?.platform !== 'linux') return;
+          if (code === 1 && data.file_name === 'MDesk-linux-amd64.deb' &&
+              /^\d+\.\d+\.\d+(\.\d+)?$/.test(data.file_version)) {
+            version.textContent = 'v' + data.file_version;
+            version.hidden = false;
+            direct.href = directUrl;
+            direct.querySelector('span').textContent = 'Ubuntu용 다운로드 (.deb)';
+          } else if (data.found === false) {
+            version.hidden = true;
+            direct.href = document.getElementById('apt-download').href;
+            direct.querySelector('span').textContent = 'APT 패키지 다운로드 (.deb)';
+          }
+        } catch (_) {
+          // The download remains usable during a temporary API outage.
+        }
+      }
+      refreshDownload();
+      document.addEventListener('visibilitychange', refreshDownload);
+      setInterval(refreshDownload, 60000);
+
       const status = document.getElementById('copy-status');
       async function copyText(text) {
         if (navigator.clipboard && window.isSecureContext) {

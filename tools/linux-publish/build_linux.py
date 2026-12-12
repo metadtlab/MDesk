@@ -111,6 +111,7 @@ def build_package(settings, config, repo):
         run('cargo', 'build', '--locked', '--lib', '--features', 'hwcodec,flutter,unix-file-copy-paste',
             '--release', cwd=build, env=env)
         run('flutter', 'build', 'linux', '--release', '--build-name', base, '--build-number', number,
+            f'--dart-define=MDESK_LINUX_PACKAGE_VERSION={version}',
             cwd=build / 'flutter', env=env)
         bundle = verify_bundle(build, env)
         filename = f'MDesk-{version}-ubuntu24.04-amd64.deb'

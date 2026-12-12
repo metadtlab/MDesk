@@ -9,13 +9,17 @@
 3. 서명 키를 자동 생성하거나 기존 키를 재사용한다.
 4. 서명된 APT 저장소와 설치 안내 페이지를 준비한다.
 
-업로드할 폴더는 항상 다음 위치다.
+직접 다운로드용 파일은 다음 위치에 생성된다.
 
 ```text
-D:\IMedix\Rust\rustdesk\dist\linux-publish\upload\linux
+D:\IMedix\Rust\rustdesk\dist\linux-publish\upload\executables\MDesk-linux-amd64.deb
 ```
 
-더블클릭 실행이 성공하면 결과 폴더도 자동으로 열린다. 이 폴더 **안의 내용**을 `https://787.kr/linux/`에 대응하는 서버 폴더에 올린다. 서버 업로드는 사용자가 처리한다.
+더블클릭 실행이 성공하면 `upload` 폴더가 열린다. 직접 다운로드를 갱신하려면 위 파일을 운영 서버의 `C:\IMedixSoft\Server\executables`에 같은 이름으로 넣는다. 전송이 끝난 임시 파일을 고정 이름으로 바꾸면 복사 중인 파일이 다운로드되는 것을 방지할 수 있다.
+
+최초 한 번은 서버 프로젝트에서 새 백엔드와 Nginx를 포함한 Docker TAR을 배포한다. 이후 파일을 교체하면 `/api/version/latest?platform=linux`가 Debian 패키지의 버전을 읽는다. 홈페이지에는 표시 버전이 나오고, Linux 앱은 시작 직후와 15분마다 전체 패키지 버전을 비교해 새 버전을 알린다. 알림 기능이 포함된 앱을 한 번 설치해야 한다.
+
+서명된 APT 저장소를 갱신할 때는 별도로 `upload\linux`를 사용한다. MDesk_API_Server의 Docker 내보내기가 이 폴더를 읽는다.
 
 `publish-linux.bat`만 더블클릭하면 **마지막으로 성공한 빌드**로 업로드 폴더를 다시 만든다. 성공한 빌드가 없으면 컴파일부터 수행한다. 소스를 수정하고 새 바이너리를 만들 때는 `build_linux.bat`를 실행한다. 파일 선택 창이나 수동 키 생성은 기본 흐름에 없다.
 
@@ -67,6 +71,7 @@ dist/linux-build/
 dist/linux-publish/
   latest.json                        # 마지막 성공 서명 결과
   upload/
+    executables/MDesk-linux-amd64.deb   # 직접 다운로드 및 Linux 앱 버전 확인용
     UPLOAD.txt                       # 서버 업로드 안내
     linux/                           # 이 안의 내용만 공개
       index.html
@@ -90,7 +95,7 @@ dist/linux-publish/
 
 업로드 폴더는 서명과 검증이 끝난 결과로 교체한다. 중간 `upload.next-*` 폴더를 올리지 않는다. 기존 패키지와 by-hash 색인은 새 결과에도 보존하므로 `dist/linux-publish`를 유지/백업한다. 자동 정리로 고객이 다운로드 중인 파일을 지우지 않는다.
 
-## 서버에 올리기
+## 서명된 APT 저장소를 정적 서버에 올리기
 
 첫 배포는 완성된 `upload/linux` 내용을 업로드한다. 업데이트에서는 패키지와 by-hash 파일을 먼저, 일반 색인과 공개 파일을 다음에, `Release`와 `Release.gpg`, **`InRelease`를 마지막에** 올린다. 마지막 파일은 임시 이름으로 올린 뒤 같은 폴더에서 이름을 바꿔 교체한다. 기존 pool/by-hash 파일은 삭제하지 않는다.
 

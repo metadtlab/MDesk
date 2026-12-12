@@ -29,7 +29,8 @@ MDesk Linux publisher - https://787.kr/linux/
   publish-linux.bat -Config custom.json "D:\release\mdesk.deb"
 
 The first run copies publish-linux.example.json to publish-linux.local.json.
-Output: dist\linux-publish\upload\linux\
+Direct download: dist\linux-publish\upload\executables\MDesk-linux-amd64.deb
+Signed APT repository: dist\linux-publish\upload\linux\
 Hosting instructions: UPLOAD.txt next to the linux folder.
 An unattended signing key is created/reused automatically inside WSL.
 No server upload is performed.

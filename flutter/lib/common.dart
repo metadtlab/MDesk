@@ -4029,6 +4029,8 @@ Future<DateTime> _saveMDeskUpdateSchedule(
 }
 
 Future<void> _restoreMDeskUpdateSchedule() async {
+  // Linux only shows an optional download notice, including after an offline start.
+  if (isLinux) return;
   try {
     final currentVersion = await bind.mainGetVersion();
     final savedVersion = bind.mainGetLocalOption(key: _kMDeskUpdateVersion);
@@ -4128,13 +4130,33 @@ Future<bool?> _checkMDeskUpdate() async {
     final currentVersion = await bind.mainGetVersion();
     debugPrint('MDesk Update Check: Current version = $currentVersion');
 
-    final uri = Uri.parse('https://admin.787.kr/api/version/latest');
+    final uri = Uri.parse(isLinux
+        ? 'https://787.kr/api/version/latest?platform=linux'
+        : 'https://admin.787.kr/api/version/latest');
     final response = await http.HttpService()
         .sendRequest(uri, http.HttpMethod.get)
         .timeout(const Duration(seconds: 25));
 
     if (response.statusCode == 200) {
       final jsonData = jsonDecode(response.body);
+
+      if (isLinux) {
+        final data = jsonData['data'];
+        if (jsonData['code'] != 1) {
+          if (data is Map && data['platform'] == 'linux' && data['found'] == false) {
+            stateGlobal.updateUrl.value = '';
+            stateGlobal.latestVersion.value = '';
+          }
+          return null;
+        }
+        final latest = mdeskLinuxUpdate(data, mdeskLinuxPackageVersion.isEmpty
+            ? currentVersion
+            : mdeskLinuxPackageVersion);
+        if (latest == null) return null;
+        stateGlobal.latestVersion.value = latest;
+        stateGlobal.updateUrl.value = latest.isEmpty ? '' : mdeskLinuxDownloadUrl;
+        return latest.isNotEmpty;
+      }
 
       if (jsonData['code'] == 1 && jsonData['data'] != null) {
         final data = jsonData['data'];

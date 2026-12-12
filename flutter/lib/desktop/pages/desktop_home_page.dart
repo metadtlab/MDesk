@@ -17,6 +17,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
 import 'package:flutter_hbb/desktop/widgets/host_password.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:flutter_hbb/utils/mdesk_update_checker.dart';
 import 'package:flutter_hbb/models/server_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/plugin/ui_manager.dart';
@@ -54,6 +55,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   var watchIsCanRecordAudio = false;
   Timer? _updateTimer;
   bool isCardClosed = false;
+  String? _dismissedLinuxVersion;
 
   final RxBool _editHover = false.obs;
 
@@ -427,7 +429,11 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             Flexible(child: loadPowered(context, marginTop: 0)),
             const SizedBox(width: 8),
           ],
-          const _VersionLabelWithRefresh(),
+          _VersionLabelWithRefresh(onUpdateFound: () {
+            if (isLinux && _dismissedLinuxVersion != null) {
+              setState(() => _dismissedLinuxVersion = null);
+            }
+          }),
         ],
       ),
     );
@@ -955,11 +961,17 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     );
   }
 
+  bool _showDownloadNotice(String url) =>
+      url.isNotEmpty &&
+      (isLinux
+          ? _dismissedLinuxVersion != stateGlobal.latestVersion.value
+          : !isCardClosed);
+
   Widget buildUpdateNotice(String updateUrl) {
     if (isMacOS || bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y') {
       return const SizedBox.shrink();
     }
-    final hasDownloadUpdate = updateUrl.isNotEmpty && !isCardClosed;
+    final hasDownloadUpdate = _showDownloadNotice(updateUrl);
     final needsInstalledUpgrade = !hasDownloadUpdate &&
         systemError.isEmpty &&
         isWindows &&
@@ -973,7 +985,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
     final appName = bind.mainGetAppNameSync();
     final title = hasDownloadUpdate ? '새 버전 알림' : '업그레이드 안내';
     final detail = hasDownloadUpdate
-        ? 'v$latestVersion'
+        ? 'v${latestVersion.split('+').first}'
         : translate('Your installation is lower version.');
 
     return Container(
@@ -1042,7 +1054,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
               icon: const Icon(Icons.close, color: Colors.white, size: 16),
               padding: EdgeInsets.zero,
               constraints: const BoxConstraints.tightFor(width: 28, height: 28),
-              onPressed: () => setState(() => isCardClosed = true),
+              onPressed: () => setState(() {
+                if (isLinux) {
+                  _dismissedLinuxVersion = latestVersion;
+                } else {
+                  isCardClosed = true;
+                }
+              }),
             ),
         ],
       ),
@@ -1051,7 +1069,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
   Widget buildHelpCards(String updateUrl) {
     // 업데이트는 버전 표시 아래의 작은 알림으로 안내한다.
-    if (!isMacOS && updateUrl.isNotEmpty && !isCardClosed) {
+    if (!isMacOS && _showDownloadNotice(updateUrl)) {
       return const SizedBox.shrink();
     }
     if (systemError.isNotEmpty) {
@@ -1526,7 +1544,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
 /// 버전 문자열 옆에서 [checkMDeskUpdate]를 수동 실행하는 새로고침 버튼
 class _VersionLabelWithRefresh extends StatefulWidget {
-  const _VersionLabelWithRefresh();
+  const _VersionLabelWithRefresh({required this.onUpdateFound});
+
+  final VoidCallback onUpdateFound;
 
   @override
   State<_VersionLabelWithRefresh> createState() =>
@@ -1542,6 +1562,7 @@ class _VersionLabelWithRefreshState extends State<_VersionLabelWithRefresh> {
     final result = await checkMDeskUpdate();
     if (!mounted) return;
     setState(() => _checking = false);
+    if (result == true) widget.onUpdateFound();
 
     // 새 버전 알림은 상단 밴드/카드로만 안내 — 하단 스낵바는 쓰지 않음
     if (result == null && mounted) {
@@ -1555,7 +1576,9 @@ class _VersionLabelWithRefreshState extends State<_VersionLabelWithRefresh> {
   @override
   Widget build(BuildContext context) {
     return FutureBuilder<String>(
-      future: bind.mainGetVersion(),
+      future: isLinux && mdeskLinuxPackageVersion.isNotEmpty
+          ? Future.value(mdeskLinuxPackageVersion.split('+').first)
+          : bind.mainGetVersion(),
       builder: (context, snapshot) {
         if (!snapshot.hasData || snapshot.data!.isEmpty) {
           return const SizedBox.shrink();

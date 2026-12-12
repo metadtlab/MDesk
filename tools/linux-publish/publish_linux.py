@@ -270,7 +270,10 @@ def publish(settings, deb):
         write(repo / 'index.html', render_index(base, version, filename, key))
         write(release_dir / 'UPLOAD.txt', f'''MDesk Linux release {version}
 Public URL: {base}/
-Upload ONLY the contents of linux/ to the web directory mapped to that URL.
+Direct download: copy executables/MDesk-linux-amd64.deb to the server's
+C:\\IMedixSoft\\Server\\executables folder. Keep this exact filename.
+Replace via a temporary file and rename it when the transfer completes.
+The signed APT repository is updated separately using the linux/ tree.
 The .deb is prebuilt; publishing does not rebuild or alter it.
 
 First upload: copy the complete linux/ tree preserving paths.
@@ -297,6 +300,10 @@ Package SHA256: {digest}
         require(not ready.exists() or (ready / marker).is_file(), 'Refusing to replace an unmanaged upload folder.')
         staged = output / ('upload.next-' + release_id)
         shutil.copytree(repo, staged / 'linux')
+        direct = staged / 'executables' / 'MDesk-linux-amd64.deb'
+        direct.parent.mkdir()
+        shutil.copyfile(pool / filename, direct)
+        require(sha256(direct) == digest, 'Direct download differs from the signed package.')
         shutil.copyfile(release_dir / 'UPLOAD.txt', staged / 'UPLOAD.txt')
         write(staged / marker, release_id + '\n')
         backup = output / ('upload.previous-' + release_id)
@@ -325,7 +332,7 @@ Package SHA256: {digest}
               f'Package: {version}\nSHA256: {digest}\nPublic URL after upload: {base}/\n'
               'Prepared locally only; no server upload was attempted.', flush=True)
         if shutil.which('wslpath'):
-            print('Windows upload folder: ' + run('wslpath', '-w', str(ready / 'linux')).strip(), flush=True)
+            print('Windows upload folder: ' + run('wslpath', '-w', str(ready)).strip(), flush=True)
 
 
 def main():
